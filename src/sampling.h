@@ -25,6 +25,10 @@ struct HitInfo {
     float  clearcoat  = 0.0f;  // Disney clearcoat [0,1]
     float  clearcoatGloss = 0.0f; // Disney clearcoat glossiness [0,1]
     int    materialID;
+    // P2 thin-sheet foliage: eval/sample add a Lambertian transmission lobe
+    // opposite the card normal (backlit leaves glow) when the material is
+    // foliage AND RENDER_LEAF_TRANSMISSION is enabled. 0 = opaque as before.
+    int    foliage = 0;
     bool   entering;    // Whether ray is entering from outside
 };
 

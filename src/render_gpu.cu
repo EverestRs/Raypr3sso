@@ -314,6 +314,17 @@ __device__ __forceinline__ float3 gpu_tuneFoliageAlbedo(float3 c) {
     return make_float3(fmaxf(o.x, 0.0f), fmaxf(o.y, 0.0f), fmaxf(o.z, 0.0f));
 }
 
+// ---- P2 thin-sheet foliage transmission ----
+// An active leaf card transmits baseColor * transmission through its back
+// side (Lambertian around -N). The SAME RENDER_LEAF_TRANSMISSION knob drives
+// the P1 coverage-aware shadow transmittance, so shading and shadowing agree.
+__device__ __forceinline__ bool gpu_foliageTransActive(const HitInfo& s) {
+    return s.foliage != 0 && d_leafCoverage != 0 && d_leafTransmission > 0.0f;
+}
+__device__ __forceinline__ float3 gpu_foliageTransColor(const HitInfo& s) {
+    return s.baseColor * d_leafTransmission;
+}
+
 // Average samples per pixel actually traced by the last GPU render
 // (megakernel or wavefront); equals spp when adaptive sampling is off.
 static double g_lastAvgSpp = 0.0;
@@ -365,6 +376,14 @@ __device__ float3 gpu_evalBSDF(const float3& inDir, const float3& outDir,
     if (gpu_isDielectric(surface)) return make_float3(0.0f, 0.0f, 0.0f);
 
     const float3 N = surface.surfaceNormal;
+    // P2: a backlit leaf transmits; the reflection lobes are on the other
+    // side of the sheet, so return the pure transmission lobe (otherwise the
+    // clamped NdotL leaves a small spurious diffuse term on the back side).
+    if (gpu_foliageTransActive(surface)) {
+        const float TdotL = -dot(N, outDir);
+        if (TdotL > 0.0f)
+            return gpu_foliageTransColor(surface) * (INV_PI * TdotL);
+    }
     const float3 V = inDir;
     const float3 L = outDir;
 
@@ -523,8 +542,12 @@ __device__ float gpu_pdfBSDF(const float3& inDir, const float3& outDir,
     const float3 V = inDir;
     const float3 L = outDir;
 
-    const float NdotL = fmaxf(1e-6f, dot(N, L));
-    const float3 H = normalize(V + L);
+    const float NdotLraw = dot(N, L);
+    const float NdotL = fmaxf(1e-6f, NdotLraw);
+    // Guard V ~ -L (possible for the new backlit foliage NEE): the half
+    // vector degenerates and its normalized NaN would poison the MIS weight.
+    const float3 Hv = V + L;
+    const float3 H = (dot(Hv, Hv) > 1e-8f) ? normalize(Hv) : N;
     const float NdotH = fmaxf(1e-6f, dot(N, H));
     const float VdotH = fmaxf(1e-6f, dot(V, H));
     const float alpha = fmaxf(0.001f, surface.roughness * surface.roughness);
@@ -549,10 +572,22 @@ __device__ float gpu_pdfBSDF(const float3& inDir, const float3& outDir,
     // don't vanish.
     float wDiffuse, wSpecular, wClearcoat;
     gpu_lobeWeights(surface, fmaxf(1e-6f, dot(N, V)), wDiffuse, wSpecular, wClearcoat);
-    const float totalW = wDiffuse + wSpecular + wClearcoat;
+    // P2: thin-sheet transmission is a fourth mixture lobe, sampled opposite
+    // the card normal. Its pdf must be present here or MIS weights desync
+    // from gpu_sampleBSDF.
+    float wTransmission = 0.0f;
+    float pdfTransmission = 0.0f;
+    if (gpu_foliageTransActive(surface)) {
+        wTransmission = 0.35f;
+        pdfTransmission = fmaxf(0.0f, -NdotLraw) * INV_PI;
+    }
+    const float reflScale = 1.0f - wTransmission;
+    wDiffuse *= reflScale; wSpecular *= reflScale; wClearcoat *= reflScale;
+    const float totalW = wDiffuse + wSpecular + wClearcoat + wTransmission;
     float pdf = 0.0f;
     if (totalW > 1e-8f) {
-        pdf = (wDiffuse * pdfDiffuse + wSpecular * pdfSpecular + wClearcoat * pdfClearcoat) / totalW;
+        pdf = (wDiffuse * pdfDiffuse + wSpecular * pdfSpecular + wClearcoat * pdfClearcoat
+               + wTransmission * pdfTransmission) / totalW;
     }
     return pdf;
 }
@@ -665,7 +700,12 @@ __device__ float3 gpu_sampleBSDF(float u1, float u2,
     // ---- Lobe weights (match gpu_pdfBSDF exactly — shared helper) ----
     float wDiffuse, wSpecular, wClearcoat;
     gpu_lobeWeights(surface, fmaxf(1e-6f, dot(inDir, N)), wDiffuse, wSpecular, wClearcoat);
-    float totalW = wDiffuse + wSpecular + wClearcoat;
+    // P2 thin-sheet transmission: sample the back hemisphere with 35%
+    // probability (mirrors gpu_pdfBSDF's mixture exactly).
+    float wTransmission = gpu_foliageTransActive(surface) ? 0.35f : 0.0f;
+    const float reflScale = 1.0f - wTransmission;
+    wDiffuse *= reflScale; wSpecular *= reflScale; wClearcoat *= reflScale;
+    float totalW = wDiffuse + wSpecular + wClearcoat + wTransmission;
     if (totalW < 1e-8f) {
         outDir = Vlocal.x*tangent + Vlocal.y*bitangent + Vlocal.z*N;
         pdf = 1.0f;
@@ -673,6 +713,17 @@ __device__ float3 gpu_sampleBSDF(float u1, float u2,
     }
 
     float uLobe = u1 * totalW;
+
+    if (uLobe < wTransmission) {
+        // ---- Transmission lobe: cosine about -N ----
+        const float uAdj = uLobe / fmaxf(wTransmission, 1e-8f);
+        float transPdf;
+        float3 Llocal = gpu_sampleCosine(uAdj, u2, transPdf);
+        outDir = Llocal.x*tangent + Llocal.y*bitangent - Llocal.z*N;
+        pdf = (wTransmission / totalW) * transPdf;
+        return gpu_evalBSDF(inDir, outDir, surface);
+    }
+    uLobe -= wTransmission;
 
     if (uLobe < wDiffuse) {
         // ---- Diffuse lobe ----
@@ -1277,6 +1328,7 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
     info.opacity       = mb.opacities[matId] * bcTex.w;  // Alpha from baseColor
     info.eta           = mb.iors[matId];
     info.materialID    = matId;
+    info.foliage       = isFoliage ? 1 : 0;
     // entering was computed above from the original outward shading normal
     // (see comment there for why origGeomNormal cannot be used).
     info.entering      = entering;
@@ -1623,8 +1675,10 @@ __device__ __forceinline__ float3 gpu_shadeAreaLights(
         float3 wi = toLight / dist;
 
         if (dist <= 1e-6f) continue;
-        float NdotL = fmaxf(0.0f, dot(surface.surfaceNormal, wi));
-        if (NdotL <= 0.0f) continue;
+        // P2: foliage transmits from its back side, so a backlit light is
+        // still a valid NEE direction; the BSDF is zero on the other side.
+        float NdotL = dot(surface.surfaceNormal, wi);
+        if (NdotL <= 0.0f && !gpu_foliageTransActive(surface)) continue;
         bool occluded;
         float3 shadowTint = gpu_transparentShadow(
             surface.position + wi * EPS_ZERO, wi, dist - 1e-4f, model, occluded,
@@ -1657,7 +1711,7 @@ __device__ __forceinline__ float3 gpu_shadeAreaLights(
         // the photon's travel direction. Light radiance carries the
         // per-render emission scale (the load-time bake stays raw).
         const float3 ltEm = lt.emission * args.emissionScale;
-        float3 contrib = ltEm * bsdfVal * NdotL / pdfSA * w_nee
+        float3 contrib = ltEm * bsdfVal * fabsf(NdotL) / pdfSA * w_nee
                        * gpu_emissionLobe(model.materials, lt.matId, -wi, ln)
                        * shadowTint;
         sumContrib += throughput * contrib / float(K);
@@ -1825,7 +1879,7 @@ __device__ __forceinline__ float3 gpu_shadeSunNee(
         wi = normalize(cosT * sw + sinT * (cosf(phi) * su + sinf(phi) * sv));
     }
     float NdotL = dot(surface.surfaceNormal, wi);
-    if (NdotL > 0.0f) {
+    if (NdotL > 0.0f || gpu_foliageTransActive(surface)) {
         bool blocked;
         float3 tint = gpu_transparentShadow(
             surface.position + wi * EPS_ZERO, wi, 1e30f, model, blocked,
@@ -1834,7 +1888,7 @@ __device__ __forceinline__ float3 gpu_shadeSunNee(
         if (!blocked) {
             float3 bsdfVal = gpu_evalBSDF(-ray.direction, wi, surface);
             if (dot(bsdfVal, bsdfVal) > 1e-16f) {
-                float3 contrib = args.sunRadiance * bsdfVal * NdotL * tint * indS;
+                float3 contrib = args.sunRadiance * bsdfVal * fabsf(NdotL) * tint * indS;
                 if (depth == 0) {
                     gpu_decomposeLobe(surface.baseColor, contrib,
                                       split.radiance_Dd, split.radiance_Ds);

@@ -1201,7 +1201,9 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 
 **P3（同轮）：卡片着色收敛**。`RENDER_FOLIAGE_NORMAL_BEND=0.25`（法线向 +Y 弯曲，打破整片卡片同向）、`RENDER_FOLIAGE_ROUGH_MIN=0.55`（高光从锐利点扩成叶面宽光泽）、`RENDER_FOLIAGE_SPEC=0.50`。480p 吊篮：饱和度 0.282→0.293、green 0.205→0.209、glow 0.180→0.183（噪声内）；cobble/awning/facade 分区不变，基线护栏 PASS。`scripts/daylight_baseline.json` 已更新为该状态——后续 P2 等改动必须继续通过 `check_daylight_baseline.py`，不得低于此基线。
 
-残留：叶片高光仍比官方亮——缺 P2 薄片透射瓣。
+**P2（同轮）：薄片透射瓣**。`gpu_evalBSDF`/`gpu_pdfBSDF`/`gpu_sampleBSDF` 增加第四个混合瓣（权重 0.35，采样半球的 -N 方向）：背光方向只返回 `baseColor × RENDER_LEAF_TRANSMISSION / π × |N·L|`，透射色与 P1 的阴影透过率共用同一旋钮，能量一致（反射 + 透射 < 1）。太阳/灯光 NEE 允许 foliage 的背面方向并用 `|N·L|`，天空反向由 BSDF 采样 + escape MIS 覆盖；`pdfBSDF` 对 `V≈-L` 的退化半向量做了保护。480p 吊篮：饱和度 0.293→0.314、glow 0.183→0.167，差分 2.3% 像素（质心在吊篮），无新增 firefly；全局 median -0.008（自适应采样/降噪的噪声级），基线护栏 PASS。基线已更新到 P2。
+
+残留：叶片高光仍比官方亮，叶间暗隙仍偏少——下一步需要更密的叶片几何或烘焙 AO，而不是继续加着色模型。
 
 ## 许可证
 
