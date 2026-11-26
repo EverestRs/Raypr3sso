@@ -25,6 +25,7 @@ option(RENDERER_FAST_MATH "Enable --use_fast_math for CUDA kernels (breaks byte-
 # only needs to surface new ones. Flip RENDERER_WERROR on for a clean branch.
 option(RENDERER_WARNINGS "Enable -Wall -Wextra for host/CUDA host code" ON)
 option(RENDERER_WERROR "Treat warnings as errors" OFF)
+option(RENDERER_BUILD_TESTS "Build CPU-only regression tests" ON)
 
 function(raypr3sso_enable_warnings target)
     if(RENDERER_WARNINGS)
@@ -198,6 +199,16 @@ target_link_libraries(Raypr3sso PRIVATE render_core)
 
 add_executable(render_server src/render_server_main.cpp)
 target_link_libraries(render_server PRIVATE render_core)
+
+# ---- Tests (CPU-only, no GPU needed) ----
+if(RENDERER_BUILD_TESTS)
+    enable_testing()
+    add_executable(dds_decode_test tests/test_dds_decode.cpp src/material.cpp)
+    target_include_directories(dds_decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(dds_decode_test PRIVATE glm stb)
+    raypr3sso_enable_warnings(dds_decode_test)
+    add_test(NAME dds_decode COMMAND dds_decode_test)
+endif()
 
 if(OIDN_DIRS)
     set_target_properties(Raypr3sso PROPERTIES

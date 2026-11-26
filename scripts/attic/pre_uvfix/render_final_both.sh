@@ -1,11 +1,14 @@
 #!/bin/bash
+# ARCHIVED (pre-UV fix, 2026-09): outputs used mirrored FBX UVs.
+# See scripts/attic/README.md.
+#
 # Final delivery: Bistro exterior daylight matched to the official reference,
 # adaptive per-pixel sampling (budget 2048, thresh 0.02), rendered TWICE in
 # one session — megakernel and wavefront (ray-reorder + material-batch on) —
 # demonstrating all three features on the deliverable itself. The two outputs
 # must be byte-identical (shared gpu_shadeBounce, __noinline__).
-cd "$(dirname "$0")/.."
-OUT=output_gpu/official_match
+cd "$(dirname "$0")/../.."
+OUT=output_gpu/archive_pre_uvfix/official_match
 mkdir -p $OUT
 
 export RENDER_EMISSION_SCALE=0.008

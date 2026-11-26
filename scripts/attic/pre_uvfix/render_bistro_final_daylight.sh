@@ -1,4 +1,7 @@
 #!/bin/bash
+# ARCHIVED (pre-UV fix, 2026-09-23): outputs used mirrored FBX UVs.
+# See scripts/attic/README.md.
+#
 # FINAL daylight exterior render — v3 lighting rig + grade (2026-09-23).
 #
 # Sun rig reverse-engineered from the official's shadow geometry: the sun
@@ -15,10 +18,10 @@
 #       shadow crush + highlight shoulder).
 # Sampling: adaptive per-pixel, budget 2048, RSE<2% + denoiser.
 #
-# Usage: ./scripts/render_bistro_final_daylight.sh [budget_spp]
-cd "$(dirname "$0")/.."
+# Usage: ./scripts/attic/pre_uvfix/render_bistro_final_daylight.sh [budget_spp]
+cd "$(dirname "$0")/../.."
 SPP=${1:-2048}
-OUT=output_gpu/final_daylight_v9
+OUT=output_gpu/archive_pre_uvfix/final_daylight_v9
 mkdir -p $OUT
 
 # load-time env (sky processing happens at model load)

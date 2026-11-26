@@ -1,4 +1,7 @@
 #!/bin/bash
+# ARCHIVED (pre-UV fix, 2026-09): outputs used mirrored FBX UVs.
+# See scripts/attic/README.md.
+#
 # Bistro 外景白天 —— 与官方参考图对齐的光照配置（README 13.6 标定值）
 #
 # 组成:
@@ -14,8 +17,8 @@
 # 像素按 AOV 相对标准误差提前收敛, 高预算下噪点收敛至不可见。
 # 旧配置 (az=30/el=48/int=8/sky=3, 相机 -15.594) 已被 13.6 标定取代。
 #
-# 用法: ./scripts/render_bistro_exterior_daylight.sh [width height budget_spp]
-cd "$(dirname "$0")/.."
+# 用法: ./scripts/attic/pre_uvfix/render_bistro_exterior_daylight.sh [width height budget_spp]
+cd "$(dirname "$0")/../.."
 W=${1:-1920}; H=${2:-1061}; SPP=${3:-2048}
 
 export RENDER_DENOISE=1
@@ -47,7 +50,7 @@ export RENDER_ADAPTIVE_CHECK=${RENDER_ADAPTIVE_CHECK:-8}
   echo "-17 3.2 0.7"
   echo "1 -0.11 -0.09"
   echo "50"
-  echo "output_gpu/render_bistro_exterior_daylight"
+  echo "output_gpu/archive_pre_uvfix/render_bistro_exterior_daylight"
   echo "render bext daylight gpu"
   echo "exit"
 } | ./build/Raypr3sso

@@ -16,8 +16,9 @@ os.makedirs(OUTDIR, exist_ok=True)
 
 CAM_IN = {"position": [-0.833, 3.099, -1.471], "direction": [0.993846, -0.104828, -0.0358017],
           "up": [0.104761, 0.99449, -0.00377383], "fov": 40.5}
-CAM_ST = {"position": [-17.0, 3.2, 0.7], "direction": [1.0, -0.11, -0.09],
-          "up": [0.0, 1.0, 0.0], "fov": 50.0}
+CAM_ST = {"position": [-23.011794, 6.429860, -0.190645],
+          "direction": [0.965115, -0.260518, 0.026140],
+          "up": [0.0, 1.0, 0.0], "fov": 37.8505}
 
 def req(method, path, body=None, binary=False):
     url = f"http://127.0.0.1:{PORT}{path}"

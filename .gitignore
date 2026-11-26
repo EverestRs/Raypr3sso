@@ -10,6 +10,8 @@ output/
 output_cpu/
 output_gpu/
 output_review/
+output_ab/
+output_pnp/
 
 # ---- 第三方预编译二进制（OIDN 可选依赖，~80MB）----
 external/oidn/

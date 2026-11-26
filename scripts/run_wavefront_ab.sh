@@ -1,6 +1,6 @@
 #!/bin/bash
 # Wavefront + adaptive-sampling A/B validation, ONE model load, 5 renders.
-# 480x270@64 Bistro exterior daylight config (README 13.6).
+# 480x270@64 Bistro exterior daylight config; camera is the official PnP pose.
 # Checks: mega==wf_plain==wf_sort (byte-identical), mega_ad==wf_ad (byte-identical).
 cd "$(dirname "$0")/.."
 OUT=output_gpu/wfab
@@ -21,7 +21,10 @@ export RENDER_SKY_FOCUS_CONE=15
 mkargs() { # $1=name $2=spp $3=outdir
   echo "create args $1"
   echo "480"; echo "270"; echo "$2"; echo "12"; echo "0.85"
-  echo "-17 3.2 0.7"; echo "1 -0.11 -0.09"; echo "50"
+  # Official camera from the offline PnP resection (output_pnp/pose.json).
+  echo "-23.011794 6.429860 -0.190645"
+  echo "0.965115 -0.260518 0.026140"
+  echo "37.8505"
   echo "$OUT/$3"
 }
 

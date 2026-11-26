@@ -60,6 +60,13 @@ for exe in "$BIN" "$SERVER"; do
     [ -x "$exe" ] || { echo "[ci] ERROR: missing $exe (run without --skip-build?)" >&2; exit 1; }
 done
 
+if [ -x "$BUILD_DIR/dds_decode_test" ]; then
+    echo "[ci] DDS decoder regression"
+    "$BUILD_DIR/dds_decode_test"
+else
+    echo "[ci] WARNING: $BUILD_DIR/dds_decode_test missing; decoder test skipped" >&2
+fi
+
 SMOKE_DIR="$(mktemp -d -t raypr3sso_ci_XXXXXX)"
 trap 'rm -rf "$SMOKE_DIR"' EXIT
 

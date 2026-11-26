@@ -24,10 +24,17 @@ Raypr3sso/
 │   ├── bvh_gpu.h / .cu            # GPU Linear BVH
 │   ├── sampling.h / .cpp          # BSDF + 重要性采样
 │   ├── render.h / .cpp            # CPU 渲染引擎
+│   ├── render_config.h            # 各渲染阶段共享的参数结构
 │   ├── render_gpu.h / .cu         # GPU 渲染 Kernel
+│   ├── render_wavefront.cu        # GPU 波前管线（重排序/材质分批）
+│   ├── cuda_tu.cu                 # 单 CUDA TU 包装（include bvh/render/wavefront）
+│   ├── gpu_scene.h / .cpp         # GPU 场景常驻资源
 │   ├── camera.h / .cpp            # 相机模型
 │   ├── image.h / .cpp             # G-buffer + 后处理
+│   ├── image_gpu.h / .cu          # GPU 后处理镜像（RENDER_POST_GPU=1）
 │   ├── console.h / .cpp           # 交互式控制台
+│   ├── http_util.h / .cpp         # HTTP/JSON/WebSocket 工具
+│   ├── render_server.h / .cpp     # 远程渲染服务
 │   └── utils.h / .cpp             # 工具函数
 ├── include/                       # 公共头文件
 │   └── types.h                    # 基础类型别名 + 常量
