@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Daylight visual baseline guard (2026-11-26, foliage P0/P1 state).
 
-Renders after this date must not look WORSE than the committed baseline:
-the P0/P1 foliage pass (per-pixel leaf albedo + coverage-aware canopy
-shadows) plus the quantile-mapped daylight tone curve. This script applies
-the same 480p metrics the calibration uses and fails when a candidate
-render regresses past the tolerances in scripts/daylight_baseline.json.
+Renders after this date must not look WORSE than the committed baselines:
+the P0/P1/P2/P3 foliage passes plus the quantile-mapped daylight tone curve.
+The canvas is picked from the input width: <1600 px uses the 480x265 preview
+baseline, >=1600 px uses the native 1920x1061 delivery baseline (the tone
+differs by resolution because the AO pass uses a pixel radius).
 
 Usage: python3 -I scripts/check_daylight_baseline.py <render.png>
 
-The candidate may be any resolution (resized to 480x265 like the
-calibration). The official plate is NOT needed: its metrics are frozen in
-the baseline JSON. Gates are one-sided where "better" has a clear direction
-(more leaf saturation, less highlight glow), two-sided for global tone.
+The candidate is resized to the baseline canvas. The official plate is NOT
+needed: its metrics are frozen in the baseline JSON. Gates are one-sided
+where "better" has a clear direction (more leaf saturation, less highlight
+glow), two-sided for global tone.
 """
 import json
 import os
@@ -21,7 +21,12 @@ import sys
 import numpy as np
 from PIL import Image
 
-W, H = 480, 265
+# Preview frames are graded at 480x265 (the calibration canvas); delivery
+# frames at 1920x1061. The tone differs by resolution because the AO pass
+# uses a PIXEL radius (12 px covers 4x more world area at 480 than at 1920),
+# so each canvas has its own committed baseline.
+PREVIEW = (480, 265)
+DELIVERY = (1920, 1061)
 ZONES = {
     "cobbleFg":    (0.30, 0.70, 0.85, 1.00),
     "facadeGreen": (0.20, 0.45, 0.15, 0.45),
@@ -35,14 +40,15 @@ WEIGHTS = np.array([0.2126, 0.7152, 0.0722])
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def load(path):
+def load(path, size):
     im = Image.open(path).convert("RGB")
-    if im.size != (W, H):
-        im = im.resize((W, H), Image.LANCZOS)
+    if im.size != size:
+        im = im.resize(size, Image.LANCZOS)
     return np.asarray(im, dtype=np.float64) / 255.0
 
 
 def metrics(a):
+    H, W = a.shape[:2]
     l = a @ WEIGHTS
     r = a.reshape(-1, 3)
     rgb = np.median(r, 0)
@@ -77,10 +83,14 @@ def main():
     if len(sys.argv) != 2:
         print(__doc__)
         return 2
-    base = json.load(open(os.path.join(HERE, "daylight_baseline.json")))
+    width = Image.open(sys.argv[1]).size[0]
+    delivery = width >= 1600
+    size = DELIVERY if delivery else PREVIEW
+    name = "daylight_baseline_1920.json" if delivery else "daylight_baseline.json"
+    base = json.load(open(os.path.join(HERE, name)))
     bm = base["metrics"]
     tol = base["tolerance"]
-    got = metrics(load(sys.argv[1]))
+    got = metrics(load(sys.argv[1], size))
 
     fails = []
 
@@ -92,7 +102,7 @@ def main():
         if not ok:
             fails.append(name)
 
-    print(f"baseline: {base['date']} {base['settings']}")
+    print(f"baseline: {base['date']} {'delivery 1920x1061' if delivery else 'preview 480x265'} {base['settings']}")
     print("global (two-sided):")
     for k in ("median", "mean", "p10"):
         gate(k, got[k], bm[k] - tol["global_luma"], bm[k] + tol["global_luma"])
@@ -115,7 +125,8 @@ def main():
     if fails:
         print(f"REGRESSION: {len(fails)} metric(s) out of tolerance: {', '.join(fails)}")
         return 1
-    print("OK: candidate is not worse than the 2026-11-26 baseline")
+    print(f"OK: candidate is not worse than the {base['date']} "
+          f"{'delivery' if delivery else 'preview'} baseline")
     return 0
 
 
