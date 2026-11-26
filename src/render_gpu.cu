@@ -227,6 +227,13 @@ __device__ float d_foliageTintB = 1.0f;
 // 0 = identity: skip the transform entirely so scenes without foliage knobs
 // stay byte-identical to the pre-P0 build.
 __device__ int d_foliageOn = 0;
+// P3 foliage shading: flat cards with same-oriented normals read as plastic.
+//   RENDER_FOLIAGE_NORMAL_BEND [0,1]: tilt the card normal toward world +Y
+//   RENDER_FOLIAGE_ROUGH_MIN   [0,1]: roughness floor (0 = off)
+//   RENDER_FOLIAGE_SPEC        [0,2]: specular scale (1 = unchanged)
+__device__ float d_foliageNormalBend = 0.0f;
+__device__ float d_foliageRoughMin = 0.0f;
+__device__ float d_foliageSpec = 1.0f;
 // Coverage-aware canopy shadows. Off (0) keeps the legacy binary alpha test
 // (mip-averaged alpha < 0.5 passes with the hole tint, >= 0.5 blocks).
 // RENDER_LEAF_TRANSMISSION switches it on: per foliage card
@@ -249,6 +256,10 @@ void applyFoliageEnvFromEnv() {
     if (const char* v = std::getenv("RENDER_FOLIAGE_TINT"))
         std::sscanf(v, "%f %f %f", &tr, &tg, &tb);
     float leafTint = fmaxf(envf("RENDER_LEAF_SHADOW_TINT", 1.0f), 0.0f);
+    // P3 shading knobs (identity defaults keep the old path).
+    float normalBend = fminf(fmaxf(envf("RENDER_FOLIAGE_NORMAL_BEND", 0.0f), 0.0f), 1.0f);
+    float roughMin = fminf(fmaxf(envf("RENDER_FOLIAGE_ROUGH_MIN", 0.0f), 0.0f), 1.0f);
+    float specScale = fminf(fmaxf(envf("RENDER_FOLIAGE_SPEC", 1.0f), 0.0f), 2.0f);
     // Coverage-aware mode is opt-in: any explicit value enables it, so an
     // absent knob leaves the legacy path byte-identical. -1 forces the
     // legacy binary path (A/B diagnostics even when a rig sets the knob).
@@ -271,6 +282,9 @@ void applyFoliageEnvFromEnv() {
     cudaMemcpyToSymbol(d_foliageTintB, &tb, sizeof(float));
     cudaMemcpyToSymbol(d_leafCoverage, &coverage, sizeof(int));
     cudaMemcpyToSymbol(d_leafTransmission, &transmission, sizeof(float));
+    cudaMemcpyToSymbol(d_foliageNormalBend, &normalBend, sizeof(float));
+    cudaMemcpyToSymbol(d_foliageRoughMin, &roughMin, sizeof(float));
+    cudaMemcpyToSymbol(d_foliageSpec, &specScale, sizeof(float));
 }
 
 // P4b: exact sRGB EOTF for baseColor textures (RENDER_SRGB_EXACT=1). The
@@ -1131,6 +1145,10 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
 
     const int matId = model.materialIds[faceIdx];
     const GPUMaterialBuffer& mb = model.materials;
+    // Foliage flag (P0 albedo / P1 shadows / P3 shading). Computed once here
+    // so the texture, normal, roughness and specular stages can all gate on it.
+    const bool isFoliage = mb.foliage && matId >= 0 && matId < mb.numMaterials &&
+                           mb.foliage[matId];
 
     // Interpolate UV coordinates
     float2 uv = make_float2(
@@ -1168,6 +1186,11 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
         // Packed SPECULAR format: roughness in G channel
         roughnessVal = packedSpec ? rt.y : (glossSpec ? 1.0f - rt.y : rt.x);
     }
+    // P3 foliage shading: leaf cards are flat, so a low texture roughness
+    // produces one uniform sharp highlight across the whole card (the
+    // plastic sheen). A roughness floor widens it into a soft leaf sheen.
+    if (isFoliage && d_foliageRoughMin > 0.0f)
+        roughnessVal = fmaxf(roughnessVal, d_foliageRoughMin);
     float metallicVal = mb.metallicFactors[matId];
     if (mb.metallicTexIds[matId] >= 0) {
         float4 mt = gpu_sampleTextureMip(mb.metallicTexIds[matId], uv.x, uv.y, texLod, mb,
@@ -1187,6 +1210,12 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
         finalNormal = gpu_sampleNormalMap(mb.normalTexIds[matId], uv.x, uv.y,
                                            shadingNormal, model, triBase, texLod);
     }
+    // P3 foliage normal bending: nudge the card normal toward world +Y so a
+    // canopy of same-oriented cards shades as a volume instead of a set of
+    // flat planes (the classic foliage trick; the card still faces its own
+    // hemisphere for downward leaves).
+    if (isFoliage && d_foliageNormalBend > 0.0f)
+        finalNormal = normalize(finalNormal + make_float3(0.0f, d_foliageNormalBend, 0.0f));
 
     HitInfo info;
     info.position      = pos;
@@ -1205,8 +1234,6 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
         info.baseColor = bcf;
     // P0 foliage albedo transform: the leaf colour is in the texture, the
     // factor is white — this runs per pixel (also for the denoiser guide).
-    const bool isFoliage = mb.foliage && matId >= 0 && matId < mb.numMaterials &&
-                           mb.foliage[matId];
     if (isFoliage && d_foliageOn) info.baseColor = gpu_tuneFoliageAlbedo(info.baseColor);
     // Denoiser-guide albedo at full detail: when the shading fetch was
     // mip-filtered (grazing / distant surfaces), re-sample level 0. Only
@@ -1244,7 +1271,7 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
                                    powf(emTex.z, emG));
         info.emission = info.emission * emCol;
     }
-    info.specular      = mb.specularFactors[matId];
+    info.specular      = mb.specularFactors[matId] * (isFoliage ? d_foliageSpec : 1.0f);
     info.roughness     = fmaxf(0.001f, roughnessVal);
     info.metallic      = metallicVal;
     info.opacity       = mb.opacities[matId] * bcTex.w;  // Alpha from baseColor

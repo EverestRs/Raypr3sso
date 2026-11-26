@@ -233,6 +233,13 @@ inline const char* const kDaylightRig[] = {
     "RENDER_FOLIAGE_SAT=1.30",
     "RENDER_FOLIAGE_TINT=0.90 0.97 1.08",
     "RENDER_LEAF_TRANSMISSION=0.20",
+    // P3 foliage shading: cards are flat planes, so a low texture roughness
+    // gives one uniform sharp highlight per card and same-oriented normals
+    // make the canopy shade as a set of planes. Tilt the normal toward +Y,
+    // floor the roughness and halve the specular.
+    "RENDER_FOLIAGE_NORMAL_BEND=0.25",
+    "RENDER_FOLIAGE_ROUGH_MIN=0.55",
+    "RENDER_FOLIAGE_SPEC=0.50",
     // P0 texture filtering: the daylight path historically omitted these, so
     // every street-level texture was sampled bilinear-only (aliasing at
     // grazing angles, detail shimmer). Same chain the combined rigs use.

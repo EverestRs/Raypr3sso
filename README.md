@@ -1197,7 +1197,11 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 - `RENDER_LEAF_TRANSMISSION`：覆盖率感知阴影——每张叶卡 `T *= (1-alpha) + alpha*transmission`（alpha 为 mip 过滤后的覆盖率），替代二值分支。未设置时旧路径字节级不变；`-1` 显式强制旧路径（A/B 诊断）。
 - `applyFoliageEnvFromEnv()`：统一解析 `RENDER_FOLIAGE_*` / `RENDER_LEAF_*`，console 与服务端共用（服务端此前从未安装 `RENDER_LEAF_SHADOW_TINT`）。
 
-定版（`kDaylightRig`）：ALBEDO 0.45 / SAT 1.30 / TINT 0.90 0.97 1.08 / TRANSMISSION 0.20。480p 实测吊篮：饱和度 0.27→0.28、过曝像素（G>0.6）22%→18%；P1 的差分集中在冠层（0.58% 像素，均值 0.004），480p 下收益有限（mip 已把叶间空隙平均掉），主要收益在 1080p+ 的冠层自阴影与叶间层次。残留：叶片高光仍比官方亮——缺 P2 薄片透射瓣 / P3 法线弯曲。
+定版（`kDaylightRig`）：ALBEDO 0.45 / SAT 1.30 / TINT 0.90 0.97 1.08 / TRANSMISSION 0.20。480p 实测吊篮：饱和度 0.27→0.28、过曝像素（G>0.6）22%→18%；P1 的差分集中在冠层（0.58% 像素，均值 0.004），480p 下收益有限（mip 已把叶间空隙平均掉），主要收益在 1080p+ 的冠层自阴影与叶间层次。
+
+**P3（同轮）：卡片着色收敛**。`RENDER_FOLIAGE_NORMAL_BEND=0.25`（法线向 +Y 弯曲，打破整片卡片同向）、`RENDER_FOLIAGE_ROUGH_MIN=0.55`（高光从锐利点扩成叶面宽光泽）、`RENDER_FOLIAGE_SPEC=0.50`。480p 吊篮：饱和度 0.282→0.293、green 0.205→0.209、glow 0.180→0.183（噪声内）；cobble/awning/facade 分区不变，基线护栏 PASS。`scripts/daylight_baseline.json` 已更新为该状态——后续 P2 等改动必须继续通过 `check_daylight_baseline.py`，不得低于此基线。
+
+残留：叶片高光仍比官方亮——缺 P2 薄片透射瓣。
 
 ## 许可证
 
