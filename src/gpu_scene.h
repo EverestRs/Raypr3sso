@@ -35,7 +35,7 @@ public:
         std::vector<float> opacities, iors;
         std::vector<int> baseColorTexIds, normalTexIds;
         std::vector<int> roughnessTexIds, metallicTexIds, emissionTexIds;
-        std::vector<int> packedSpecFlags, alphaCutout, uvFlipU, shadowOpaque;
+        std::vector<int> packedSpecFlags, alphaCutout, uvFlipU, shadowOpaque, foliage;
         std::vector<float3> emissionAxis;
         std::vector<float> emissionLobeK, emissionLobeU, emissionGamma;
     };

@@ -106,6 +106,7 @@ GPUModelData uploadModelToGPU(const float3* verts, int numVerts,
     data.materials.mipHeights     = matBuf.mipHeights;
     data.materials.mipLevelStart  = matBuf.mipLevelStart;
     upMat(data.materials.alphaCutout,       matBuf.alphaCutout,       matBuf.numMaterials * sizeof(int), "aco");
+    upMat(data.materials.foliage,           matBuf.foliage,           matBuf.numMaterials * sizeof(int), "fol");
     upMat(data.materials.uvFlipU,           matBuf.uvFlipU,           matBuf.numMaterials * sizeof(int), "ufu");
     upMat(data.materials.shadowOpaque,      matBuf.shadowOpaque,      matBuf.numMaterials * sizeof(int), "sopq");
     upMat(data.materials.emissionAxis,      matBuf.emissionAxis,      matBuf.numMaterials * sizeof(float3), "eax");
@@ -154,6 +155,7 @@ void freeGPUModel(GPUModelData& data) {
     cuf(data.materials.texFormats);
     cuf(data.materials.texByteOffsets);
     cuf(data.materials.alphaCutout);
+    cuf(data.materials.foliage);
     cuf(data.materials.uvFlipU);
     cuf(data.materials.shadowOpaque);
     cuf(data.materials.emissionAxis); cuf(data.materials.emissionLobeK); cuf(data.materials.emissionLobeU); cuf(data.materials.emissionGamma);

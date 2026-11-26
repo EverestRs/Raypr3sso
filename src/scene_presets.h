@@ -85,14 +85,14 @@ inline const char* const kInteriorRig[] = {
 
 // Combined interior+exterior bistro rig (web viewer + gallery). The interior
 // keeps the calibrated delta sun through the windows + fixture gain; the
-// exterior view gets the DAYLIGHT calibration the standalone `daylight`
-// preset proved against the official plate (README 13.13): real-daylight
-// qwantani sky (cool window counterlight — the physical fix for the warm
-// wash), ACES shoulder (the tanh clip deliberately keeps blown highlights
-// warm, which turned the whole street frame orange at exposure 2.5), gray-world
-// WB, display saturation, sun-keyed split-tone, midtone curve, AO.
-// Deliberately NOT inherited from kDaylightRig: RENDER_GRADE_BANDS (a LUT
-// fitted to the exterior plate — wrong on interior wood), RENDER_INDIRECT_SCALE
+// exterior view gets the daylight calibration baseline (pre-UV rig, README
+// 13.6/13.13): real-daylight qwantani sky (cool window counterlight — the
+// physical fix for the warm wash), ACES shoulder (the tanh clip deliberately
+// keeps blown highlights warm, which turned the whole street frame orange at
+// exposure 2.5), gray-world WB, display saturation, sun-keyed split-tone,
+// midtone curve, AO. The v11 band LUT was fitted on mirrored FBX UVs and was
+// removed 2026-11-25.
+// Deliberately NOT inherited from kDaylightRig: RENDER_INDIRECT_SCALE
 // (0.48 would gut the interior's bounce-dominated lighting),
 // RENDER_EMISSION_SCALE=0.008 (would kill the interior fixtures).
 inline const char* const kCombinedRig[] = {
@@ -150,11 +150,12 @@ inline const char* const kCombinedRig[] = {
 // setenv). Only the keys that DIFFER from the indoor rig or must be
 // explicitly present are listed; load-time knobs (SKY_*, FIXTURE_GAIN) and
 // the shared process knobs (TONEMAP/CURVE/AO/OIDN/ADAPTIVE) stay in
-// kCombinedRig. Calibrated 2026-11-21 (grid rounds 1-3): the high warm sun
-// replaces the interior's low window raker, fixtures go nearly off for
-// daytime, bounce is suppressed, and the v11-fitted band grade pulls the
-// street plate toward the official (medRGB 0.337/0.349/0.361 vs official
-// 0.353/0.349/0.361, R:G 0.97 vs 1.01, B:G 1.03 = exact).
+// kCombinedRig. Calibrated 2026-11-21 as the pre-UV-fix baseline: the high
+// warm sun replaces the interior's low window raker, fixtures go nearly off,
+// and bounce is suppressed. The v11 band LUT was removed 2026-11-25 — it was
+// fitted against renders with mirrored FBX UVs and must be re-fitted on the
+// fixed path. The sun/emission/WB/sat/split values below are retained as the
+// starting point; without the LUT the street reads darker/cooler.
 inline const char* const kCombinedStreetRig[] = {
     "RENDER_SUN_AZ=-50",
     "RENDER_SUN_EL=55",
@@ -169,7 +170,6 @@ inline const char* const kCombinedStreetRig[] = {
     "RENDER_SPLIT_KEY=sun",
     "RENDER_SPLIT_WARM=0.08",
     "RENDER_SPLIT_COOL=0.07",
-    "RENDER_GRADE_BANDS=0.1004,1.6538,1.7200,2.0000 0.1611,1.1273,1.1915,1.2694 0.1998,0.9589,1.0041,0.9506 0.2270,1.1610,1.1594,1.0324 0.2675,1.2468,1.2331,1.0830 0.3698,1.0257,1.0243,0.9112 0.6783,0.8466,0.8409,0.7814 0.8386,0.8918,0.8736,0.8105 0.8941,0.9692,0.9430,0.8632",
     // P0 texture clarity — MUST be repeated here: the outdoor profile is a
     // self-contained parse (the task carries only its keys), and the street
     // is exactly the view whose grazing floor needs the aniso mips.
@@ -179,13 +179,17 @@ inline const char* const kCombinedStreetRig[] = {
     nullptr,
 };
 
-// Official daylight exterior match (README 13.6/13.13; delivery
-// output_gpu/final_daylight_v11, one-click repro scripts/render_final_v10.sh).
+// Daylight exterior calibration baseline (pre-UV fix; README 13.6/13.10/
+// 13.13; one-click repro scripts/render_bistro_official_match.sh).
 // Real-daylight yaw-rotated qwantani HDRI + warm delta sun + ACES +
-// sun-keyed split-tone + LUT band grade + adaptive sampling.
+// sun-keyed split-tone + adaptive sampling. The v11 band LUT was removed
+// 2026-11-25 (fitted on mirrored FBX UVs); re-fit after re-rendering.
 inline const char* const kDaylightRig[] = {
     "RENDER_SKY_SCALE=2.3",
-    "RENDER_SKY_TINT=0.80 0.92 1.22",
+    // 2026-11-26: neutral sky tint. The old blue push (0.80/0.92/1.22) made
+    // the sky R/B x0.76 and every shadow read blue (shadow B/G 1.07 vs the
+    // official plate 0.95); neutral tint measured B/G 0.98.
+    "RENDER_SKY_TINT=0.95 0.98 1.00",
     "RENDER_SKY_HORIZON=0.5",
     "RENDER_SKY_HTRANS=0.6",
     "RENDER_SKY_FOCUS_DIM=0.999",
@@ -201,8 +205,39 @@ inline const char* const kDaylightRig[] = {
     "RENDER_WB_STRENGTH=0.5",
     "RENDER_SPLIT_KEY=sun",
     "RENDER_SPLIT_WARM=0.08",
-    "RENDER_SPLIT_COOL=0.07",
+    "RENDER_SPLIT_COOL=0",          // no extra blue in the shade
     "RENDER_INDIRECT_SCALE=0.48",
+    // Daylight look: bloom off (the Clum>=1 threshold fires on the sunlit
+    // street and the multi-scale glow washed the lamps/signs), and the
+    // interior blocker fills the empty shell behind the windows.
+    "RENDER_BLOOM=0",
+    "RENDER_INTERIOR_BLOCKER=1",
+    // Street lamps off in daylight (the plate's lanterns are amber glass lit
+    // by ambient): dim the emission, tint the red glass toward amber.
+    "RENDER_LAMP_TINT=1.0 2.3 8.0",
+    "RENDER_LAMP_GAIN=0.15",
+    // Foliage (P0/P1, 2026-11-26): the leaf cards' material factor is white,
+    // so these now run PER PIXEL on the sampled albedo in the kernel (the
+    // factor-side version was a no-op on the neon-green texture). Measured
+    // against the plate's hanging baskets: ours sat 22% of pixels with
+    // G>0.6 vs the plate's 8% and were slightly LESS saturated (0.27 vs
+    // 0.35) — the plastic look is blown leaf highlights, not excess chroma.
+    // So: darken (0.45), restore chroma lost to 480p mip filtering (1.30;
+    // 1.5 measured marginally better at 480p but risks oversaturation at
+    // the 1080p delivery), mild cool tint. The 0.20 thin-sheet transmission
+    // switches canopy shadows to coverage-aware
+    // (T *= (1-alpha)+alpha*transmission per card), so filtered canopies
+    // self-shadow smoothly instead of leaking all the sun through
+    // mip-averaged "holes".
+    "RENDER_FOLIAGE_ALBEDO=0.45",
+    "RENDER_FOLIAGE_SAT=1.30",
+    "RENDER_FOLIAGE_TINT=0.90 0.97 1.08",
+    "RENDER_LEAF_TRANSMISSION=0.20",
+    // P0 texture filtering: the daylight path historically omitted these, so
+    // every street-level texture was sampled bilinear-only (aliasing at
+    // grazing angles, detail shimmer). Same chain the combined rigs use.
+    "RENDER_MIPMAP=1",
+    "RENDER_ANISO=4",
     "RENDER_AO=1",
     "RENDER_OIDN=1",
     // Multi-scale albedo-guided detail transfer (Laplacian 3/7/15 px).
@@ -214,8 +249,20 @@ inline const char* const kDaylightRig[] = {
     "RENDER_DENOISE_DETAIL_SCALES=3",
     "RENDER_DENOISE_DETAIL_DECAY=0.7",
     "RENDER_DENOISE_NOISE_TARGET=0.12",
-    "RENDER_CURVE=0,0 0.1,0.06 0.2,0.13 0.3,0.20 0.4,0.27 0.55,0.50 0.66,0.74 0.85,0.88 1,0.96",
-    "RENDER_GRADE_BANDS=0.1004,1.6538,1.7200,2.0000 0.1611,1.1273,1.1915,1.2694 0.1998,0.9589,1.0041,0.9506 0.2270,1.1610,1.1594,1.0324 0.2675,1.2468,1.2331,1.0830 0.3698,1.0257,1.0243,0.9112 0.6783,0.8466,0.8409,0.7814 0.8386,0.8918,0.8736,0.8105 0.8941,0.9692,0.9430,0.8632",
+    // 2026-11-26 recalibration on the NEW rig (neutral sky tint, blocker,
+    // lamps dimmed/amber, muted foliage): 480p/320spp base frames at four
+    // exposures, then TWO curve families fitted with the ENGINE's
+    // interpolation (Fritsch-Carlson cubic + Rec.601 luma):
+    //   - 7-knot Nelder-Mead against global stats + zone medians: matches the
+    //     medians but buys it with a flat 0.25-0.5 plateau (20% of pixels
+    //     collapse to one tone) — rejected;
+    //   - 1D quantile transport (render luma CDF -> plate luma CDF): smooth,
+    //     no degenerate segments. INSTALLED.
+    // Base-frame check (480p, split off): median 0.348/0.360,
+    // p10 0.077/0.083, p25 0.177/0.162, p75 0.603/0.603; zones cobble
+    // 0.753/0.777, awning 0.191/0.192, topStrip 0.355/0.320, vespa 0.248/0.364
+    // (vespa/facade residual is GI, not tone). Exposure unchanged at 0.65.
+    "RENDER_CURVE=0,0 0.08,0.03986 0.16,0.11298 0.25,0.28563 0.35,0.42959 0.5,0.50911 0.65,0.6063 0.8,0.89069 1,1",
     "RENDER_ADAPTIVE_SPP=1",
     "RENDER_ADAPTIVE_MIN=48",
     "RENDER_ADAPTIVE_THRESH=0.02",
@@ -297,22 +344,26 @@ inline bool findScenePreset(const std::string& name, ScenePreset& out) {
         return true;
     }
     if (name == "daylight") {
-        // Official Bistro daylight exterior match
-        // (reference/official_bistro_daylight.png). Camera from the v11
-        // delivery (street-corner eye height); qwantani_azm55 is the
-        // yaw-rotated real-daylight HDRI. The rig below reproduces
-        // output_gpu/final_daylight_v11 / scripts/render_final_v10.sh
-        // (README 13.13) with no external env setup.
-        out.camera.position  = float3(-17.0f, 3.2f, 0.7f);
-        out.camera.direction = float3(1.0f, -0.11f, -0.09f);
+        // Official Bistro daylight exterior framing
+        // (reference/official_bistro_daylight.png). Camera is the 2026-11-25
+        // offline PnP resection (scripts/pnp_camera.py: 46/56 inliers,
+        // 0.47px median, world-up/no-roll); qwantani_azm55 is the
+        // yaw-rotated real-daylight HDRI. The rig is the archived pre-UV
+        // baseline (output_gpu/archive_pre_uvfix/final_daylight_v11) with the
+        // band LUT removed; exposure and the luma curve were re-calibrated on
+        // 2026-11-26 on the NEW rig (neutral sky/blocker/lamps/foliage) against
+        // the official plate on this exact pose/UV path
+        // (scripts/calib_daylight_uvfix.py, 480p base frames + 9-knot fit).
+        out.camera.position  = float3(-23.011794f, 6.429860f, -0.190645f);
+        out.camera.direction = float3(0.965115f, -0.260518f, 0.026140f);
         out.camera.up        = float3(0.0f, 1.0f, 0.0f);
-        out.camera.fov       = 50.0f;
+        out.camera.fov       = 37.8505f;
         out.spp = 2048; out.width = 1920; out.height = 1061;  // official canvas
-        out.exposure = 0.70f;
+        out.exposure = 0.65f;
         out.maxDepth = 12;
         out.modelFbx = "BistroExterior.fbx";
         out.skyFile  = "models/Bistro_v5_2/qwantani_azm55_4k.hdr";
-        out.note     = "official daylight exterior match (v11 delivery rig)";
+        out.note     = "daylight exterior baseline (official PnP pose; 2026-11-26 exposure/curve recalibration on new rig)";
         out.rigEnv   = kDaylightRig;
         return true;
     }
@@ -334,11 +385,12 @@ inline bool findScenePreset(const std::string& name, ScenePreset& out) {
     }
     if (name == "bistro") {
         // Combined interior+exterior scene (Model::createCombined — both FBX
-        // in one BVH, windows see-through both ways). Colour-calibrated to
-        // the official daylight plate via kCombinedRig (qwantani real-daylight
-        // HDRI + ACES + WB + grade): the old kloppenheim sunset sky + tanh
-        // shoulder at exposure 2.5/6.0 pushed the street frame into a full
-        // orange cast (median R:G 1.53 vs official 1.01). Outdoor exposure
+        // in one BVH, windows see-through both ways). Colour baseline
+        // calibrated pre-UV fix via kCombinedRig (qwantani real-daylight
+        // HDRI + ACES + WB + split-tone; the v11 band LUT is not applied):
+        // the old kloppenheim sunset sky + tanh shoulder at exposure 2.5/6.0
+        // pushed the street frame into a full orange cast (median R:G 1.53
+        // vs official 1.01). Outdoor exposure
         // matches the standalone `daylight` preset (0.70); the indoor tier
         // is calibrated against the interior delivery median.
         out.camera.position  = float3(-0.833f, 3.099f, -1.471f);

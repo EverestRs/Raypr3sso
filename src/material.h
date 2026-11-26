@@ -168,8 +168,16 @@ struct GPUMaterialBuffer {
                             // (emission gamma: 5 = contrast bake for interior lamps;
                             //  2.2 for colored string lights whose pow5 colors crush)
     int*    uvFlipU;        // 1 = mirror u for this material's texture sampling
-                            // (RENDER_UVFLIP_U comma list — e.g. the MenuSign board
-                            //  whose authored UV reads mirrored from the camera side)
+                            // (RENDER_UVFLIP_U comma list, mirrored about each
+                            //  face's UV-bbox center so atlas islands stay intact)
+    int*    foliage;        // 1 = foliage material (name match, P0/P1 2026-11-26).
+                            // Shading applies RENDER_FOLIAGE_* per pixel (the leaf
+                            // colour lives in the texture; the material factor is
+                            // white, so the old factor-level saturation was a
+                            // no-op). Shadow rays use coverage-aware transmission
+                            // when RENDER_LEAF_TRANSMISSION is set. Kept separate
+                            // from alphaCutout: "Plantpots" matches "plant" but
+                            // must not transmit sun like a leaf.
     int*    shadowOpaque;   // 1 = provably opaque blocker: shadow rays can treat
                             // ANY hit on this material as blocking without running
                             // the full hit-info evaluation (baseColor/roughness/

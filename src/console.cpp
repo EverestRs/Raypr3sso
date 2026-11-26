@@ -276,6 +276,7 @@ void Console::run() {
                 auto& emU = materialData.emissionLobeU;
                 auto& emGamma = materialData.emissionGamma;
                 auto& aco = materialData.alphaCutout;
+                auto& fol = materialData.foliage;
                 auto& ufu = materialData.uvFlipU;
                 GPUScene::applyMaterialTuning(model, materialData);
                 // Use raw baseColorFactor from FBX. GPU will sample textures on its own,
@@ -343,6 +344,7 @@ void Console::run() {
                 hostMat.emissionLobeU    = emU.data();
                 hostMat.emissionGamma    = emGamma.data();
                 hostMat.alphaCutout      = aco.data();
+                hostMat.foliage          = fol.data();
                 hostMat.uvFlipU          = ufu.data();
                 hostMat.shadowOpaque     = sopq.data();
                 // Texture texel offsets were prepared by GPUScene::uploadTextures.
@@ -429,11 +431,10 @@ void Console::run() {
                 // NEE samples per rough hit (RENDER_NEE_K, default 4; lower = faster preview)
                 if (const char* nk = std::getenv("RENDER_NEE_K"))
                     setNeeK(std::max(1, (int)std::strtof(nk, nullptr)));
-                // Foliage shadow transmission (RENDER_LEAF_SHADOW_TINT, default
-                // 1.0 = holes fully open). Real canopies leak less light; the
-                // official Bistro terrace dapple sits at ~0.6 of open sun.
-                if (const char* lt = std::getenv("RENDER_LEAF_SHADOW_TINT"))
-                    setLeafShadowTint(fmaxf(0.0f, std::strtof(lt, nullptr)));
+                // Foliage P0/P1: per-pixel albedo transform (RENDER_FOLIAGE_*)
+                // and coverage-aware leaf shadows (RENDER_LEAF_*), shared
+                // with the render server.
+                applyFoliageEnvFromEnv();
                 // P4b: exact sRGB EOTF for baseColor textures (default pow2.2)
                 if (const char* sr = std::getenv("RENDER_SRGB_EXACT"))
                     setSrgbExact(std::atoi(sr) != 0);
@@ -806,6 +807,38 @@ void Console::run() {
                 std::cout << "Model: create model <id> models/Bistro_v5_2 "
                           << preset.modelFbx << " "
                           << (preset.skyFile ? preset.skyFile : "null") << "\n";
+        } else if (cmd == "matbounds") {
+            // Per-material AABB: locates facade/glass/window geometry in world
+            // space (used to place the interior blocker; diagnostics only).
+            std::string modelId;
+            iss >> modelId;
+            auto mit = models.find(modelId);
+            if (mit == models.end()) {
+                std::cout << "Model '" << modelId << "' not found.\n";
+                continue;
+            }
+            const Model& model = *mit->second;
+            struct MB { int count = 0; float3 lo{1e30f}, hi{-1e30f}; };
+            std::unordered_map<const Material*, MB> acc;
+            for (const auto& f : model.faces()) {
+                if (!f.material) continue;
+                MB& mb = acc[f.material];
+                mb.count++;
+                for (int k = 0; k < 3; ++k) {
+                    mb.lo = glm::min(mb.lo, f.v[k]);
+                    mb.hi = glm::max(mb.hi, f.v[k]);
+                }
+            }
+            std::vector<std::pair<const Material*, MB>> rows(acc.begin(), acc.end());
+            std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+                return a.second.count > b.second.count;
+            });
+            for (const auto& r : rows) {
+                const MB& mb = r.second;
+                std::cout << "  " << r.first->name << " faces=" << mb.count
+                          << " min=(" << mb.lo.x << "," << mb.lo.y << "," << mb.lo.z << ")"
+                          << " max=(" << mb.hi.x << "," << mb.hi.y << "," << mb.hi.z << ")\n";
+            }
         } else if (cmd == "findgeom") {
             std::string modelId;
             iss >> modelId;

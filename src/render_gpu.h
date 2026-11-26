@@ -318,6 +318,13 @@ void applyRenderConfig(GPURenderArgs& args, const RenderConfig& config,
                        bool physicalEnvFallback = false);
 // Foliage shadow transmission knob (RENDER_LEAF_SHADOW_TINT, default 1.0)
 void setLeafShadowTint(float t);
+// Foliage P0/P1 env assembly (shared by the console and the render server,
+// which previously never installed RENDER_LEAF_SHADOW_TINT):
+//   RENDER_FOLIAGE_ALBEDO / _SAT / _TINT -> per-pixel leaf albedo transform
+//   RENDER_LEAF_SHADOW_TINT             -> legacy hole pass-through tint
+//   RENDER_LEAF_TRANSMISSION            -> coverage-aware canopy shadows:
+//     shadow rays use T *= (1-alpha) + alpha*transmission per foliage card.
+void applyFoliageEnvFromEnv();
 // Exact sRGB EOTF for baseColor textures (RENDER_SRGB_EXACT=1; default pow2.2)
 void setSrgbExact(int v);
 // Average samples actually traced per pixel by the last GPU render

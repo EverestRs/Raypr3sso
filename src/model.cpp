@@ -108,6 +108,142 @@ void Model::addSphere(const float3& center, float radius,
     }
 }
 
+// Q1 blue-window fix: a dark box filling the building interior behind the
+// window openings. The standalone exterior is a hollow shell: rays entering
+// through the panes hit the shell's inner walls, which are lit only by blue
+// skylight, so the windows read bright blue (B/G 2.23 vs the official
+// plate's 1.47 at the same pixels; the combined scene's real interior gives
+// 1.46). The box absorbs those rays. Albedo 0.03 keeps the window recesses
+// dark like the official plate; the sun patch entering through a pane still
+// lands on it (physically plausible).
+void Model::addInteriorBlocker(const float3& bminIn, const float3& bmaxIn) {
+    // Bounds: explicit env wins; otherwise derive from the GLASS faces (the
+    // window band) so the box follows the asset instead of camera-coordinate
+    // guesses; fall back to the caller's defaults when no glass is present.
+    float3 bmin = bminIn, bmax = bmaxIn;
+    bool haveEnv = false;
+    if (const char* v = std::getenv("RENDER_BLOCKER_MIN")) {
+        std::sscanf(v, "%f %f %f", &bmin.x, &bmin.y, &bmin.z);
+        haveEnv = true;
+    }
+    if (const char* v = std::getenv("RENDER_BLOCKER_MAX")) {
+        std::sscanf(v, "%f %f %f", &bmax.x, &bmax.y, &bmax.z);
+        haveEnv = true;
+    }
+    float inset = 0.15f;
+    if (const char* v = std::getenv("RENDER_BLOCKER_INSET"))
+        inset = std::fmaxf(0.0f, std::strtof(v, nullptr));
+    const float3 lo = bmin + float3(inset);
+    const float3 hi = bmax - float3(inset);
+    if (hi.x <= lo.x || hi.y <= lo.y || hi.z <= lo.z) {
+        std::cerr << "interior blocker: invalid box after inset, skipped\n";
+        return;
+    }
+
+    // Append the blocker material with a face-pointer remap: every face
+    // stores a raw Material* and push_back may reallocate m_materials.
+    std::vector<int> faceMatIdx(m_faces.size(), -1);
+    for (size_t i = 0; i < m_faces.size(); ++i)
+        if (m_faces[i].material)
+            faceMatIdx[i] = int(m_faces[i].material - m_materials.data());
+    Material blocker;
+    blocker.name = "InteriorBlocker";
+    blocker.baseColorFactor = float3(0.03f, 0.03f, 0.03f);
+    blocker.roughnessFactor = 1.0f;
+    blocker.metallicFactor  = 0.0f;
+    blocker.specularFactor  = 0.02f;
+    blocker.opacity         = 1.0f;
+    blocker.ior             = 1.0f;
+    m_materials.push_back(blocker);
+    const Material* mat = &m_materials.back();
+    for (size_t i = 0; i < m_faces.size(); ++i)
+        if (faceMatIdx[i] >= 0)
+            m_faces[i].material = m_materials.data() + faceMatIdx[i];
+
+    // Blocker geometry in dedicated stable vertex storage (m_vertexData is
+    // exactly reserved for the FBX scene; growing it would dangle every face).
+    //   - default: one dark triangle 0.4 m behind every face of the Bistro's
+    //     window glass (MASTER_Glass_Exterior). Exact per-window backing:
+    //     unlike a bounding box it can never poke through a roof or occlude
+    //     the neighbouring facade (both measured 2026-11-25 with box forms).
+    //   - RENDER_BLOCKER_MIN/MAX set: explicit box (diagnostics).
+    m_blockerVerts.clear();
+    auto addTri = [&](const float3& a, const float3& b, const float3& c,
+                      const float3& n) {
+        const size_t base = m_blockerVerts.size();
+        m_blockerVerts.push_back(makeVertexData(n, float2(0, 0)));
+        m_blockerVerts.push_back(makeVertexData(n, float2(1, 0)));
+        m_blockerVerts.push_back(makeVertexData(n, float2(0, 1)));
+        Face f;
+        f.v[0] = a; f.v[1] = b; f.v[2] = c;
+        f.data[0] = &m_blockerVerts[base + 0];
+        f.data[1] = &m_blockerVerts[base + 1];
+        f.data[2] = &m_blockerVerts[base + 2];
+        f.material = mat;
+        m_faces.push_back(f);
+    };
+    if (haveEnv) {
+        const float3 lo = bmin + float3(inset);
+        const float3 hi = bmax - float3(inset);
+        if (hi.x <= lo.x || hi.y <= lo.y || hi.z <= lo.z) {
+            std::cerr << "interior blocker: invalid box after inset, skipped\n";
+            m_materials.pop_back();
+            return;
+        }
+        auto quad = [&](const float3& v0, const float3& v1, const float3& v2,
+                        const float3& v3, const float3& n) {
+            addTri(v0, v1, v2, n);
+            addTri(v0, v2, v3, n);
+        };
+        const float3 c000(lo.x, lo.y, lo.z), c100(hi.x, lo.y, lo.z);
+        const float3 c010(lo.x, hi.y, lo.z), c110(hi.x, hi.y, lo.z);
+        const float3 c001(lo.x, lo.y, hi.z), c101(hi.x, lo.y, hi.z);
+        const float3 c011(lo.x, hi.y, hi.z), c111(hi.x, hi.y, hi.z);
+        const float3 nx(-1, 0, 0), px(1, 0, 0), ny(0, -1, 0);
+        const float3 py(0, 1, 0), nz(0, 0, -1), pz(0, 0, 1);
+        quad(c000, c010, c011, c001, nx);
+        quad(c100, c101, c111, c110, px);
+        quad(c000, c001, c101, c100, ny);
+        quad(c010, c110, c111, c011, py);
+        quad(c000, c100, c110, c010, nz);
+        quad(c001, c011, c111, c101, pz);
+        fprintf(stderr,
+                "interior blocker: box [%.2f %.2f %.2f]..[%.2f %.2f %.2f] "
+                "(12 tris, albedo 0.03, inset %.2fm)\n",
+                lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, inset);
+        return;
+    }
+
+    const float3 center = (bminIn + bmaxIn) * 0.5f;
+    const size_t faceCount = m_faces.size();   // snapshot before appending
+    auto isWindowGlass = [](const Material* m) {
+        if (!m) return false;
+        std::string n = m->name;
+        std::transform(n.begin(), n.end(), n.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        std::string norm;
+        for (char c : n) if (c != '_' && c != ' ') norm += c;
+        return norm.find("glassexterior") != std::string::npos;
+    };
+    int added = 0;
+    for (size_t i = 0; i < faceCount; ++i) {
+        const Face& f = m_faces[i];
+        if (!isWindowGlass(f.material)) continue;
+        float3 fn = glm::cross(f.v[1] - f.v[0], f.v[2] - f.v[0]);
+        const float len = glm::length(fn);
+        if (len < 1e-12f) continue;
+        fn = fn / len;
+        const float3 fc = (f.v[0] + f.v[1] + f.v[2]) * (1.0f / 3.0f);
+        if (glm::dot(fn, center - fc) < 0.0f) fn = -fn;  // point into the building
+        const float3 off = fn * 0.4f;
+        addTri(f.v[0] + off, f.v[1] + off, f.v[2] + off, fn);
+        ++added;
+    }
+    fprintf(stderr,
+            "interior blocker: %d window-backing tris (albedo 0.03, 0.4m behind glass)\n",
+            added);
+}
+
 void Model::addBox(const float3& center, const float3& half,
                    const Material* material) {
     const float3 c = center;
@@ -433,14 +569,34 @@ Model Model::createSphereTestScene(const std::string& type) {
 
 Model::Model(const std::string& model_folder,
              const std::string& model_name,
-             const std::string& skyMap_name) {
+             const std::string& skyMap_name,
+             bool allowInteriorBlocker) {
 #ifndef RENDERER_HAS_ASSIMP
     (void)model_folder;
     (void)model_name;
+    (void)allowInteriorBlocker;
     std::cerr << "Warning: assimp not available. Use createTestScene() instead.\n";
 #else
-    if (importFbx(model_folder, model_name))
+    if (importFbx(model_folder, model_name)) {
+        // Q1 blue-window fix (gated, exterior only): see addInteriorBlocker.
+        const char* blk = std::getenv("RENDER_INTERIOR_BLOCKER");
+        if (allowInteriorBlocker && blk && std::atoi(blk) != 0) {
+            std::string lower = model_name;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            if (lower.find("exterior") != std::string::npos) {
+                // Fallback box: the Bistro interior FBX bounds. The method
+                // auto-derives a tighter box from the glass faces when the
+                // asset provides them (env MIN/MAX still win).
+                addInteriorBlocker(float3(-2.06f, 0.23f, -13.94f),
+                                   float3(13.56f, 7.51f, 5.47f));
+            } else {
+                std::cerr << "interior blocker: skipped (exterior loads only, '"
+                          << model_name << "')\n";
+            }
+        }
         finalizeScene(skyMap_name);
+    }
 #endif
 }
 
@@ -458,12 +614,24 @@ bool Model::importFbx(const std::string& model_folder,
 
     auto tStart = std::chrono::steady_clock::now();
     sceneProgress::report("parse", 0, 1);
+
+    // FBX stores UVs with V pointing up; DDS texels are addressed top-down.
+    // Bistro was authored for UE4, whose FBX importer flips V. Without the same
+    // flip every texture is sampled vertically mirrored (only signage reveals
+    // it: MENU boards read upside down while most surfaces hide it).
+    std::string ext = path.size() > 4 ? path.substr(path.size() - 4) : "";
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    bool flipUVs = (ext == ".fbx");
+    if (const char* e = std::getenv("RENDER_FBX_VFLIP")) flipUVs = std::atoi(e) != 0;
+
     Assimp::Importer importer;
-    const aiScene* scene = importer.ReadFile(path,
-        aiProcess_Triangulate |
-        aiProcess_PreTransformVertices |
-        aiProcess_OptimizeMeshes |
-        aiProcess_FixInfacingNormals);
+    unsigned int flags = aiProcess_Triangulate |
+                         aiProcess_PreTransformVertices |
+                         aiProcess_OptimizeMeshes |
+                         aiProcess_FixInfacingNormals;
+    if (flipUVs) flags |= aiProcess_FlipUVs;
+    const aiScene* scene = importer.ReadFile(path, flags);
 
     if (!scene || !scene->mRootNode) {
         std::cerr << "Failed to load: " << importer.GetErrorString() << std::endl;
@@ -1022,7 +1190,10 @@ Model Model::createCombined(const std::string& model_folder,
                             const std::string& skyMap_name) {
     std::vector<std::unique_ptr<Model>> parts;
     for (const auto& name : files) {
-        auto part = std::make_unique<Model>(model_folder, name, std::string("null"));
+        // No blocker in parts: the merge copies faces into a new pool, so a
+        // part-local blocker's vertex pointers would dangle (and the combined
+        // scene has a real interior anyway).
+        auto part = std::make_unique<Model>(model_folder, name, std::string("null"), false);
         if (part->m_faces.empty()) {
             std::cerr << "Combined load failed for " << name << std::endl;
             return Model();

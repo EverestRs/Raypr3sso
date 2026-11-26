@@ -64,9 +64,13 @@ public:
     Model& operator=(Model&&) = default;
 
     // Load FBX scene via assimp
+    // allowInteriorBlocker=false for createCombined's parts: the merge copies
+    // faces into a new vertex pool, so a part-local blocker's vertex pointers
+    // would dangle (the combined scene has a real interior anyway).
     Model(const std::string& model_folder,
           const std::string& model_name,
-          const std::string& skyMap_name);
+          const std::string& skyMap_name,
+          bool allowInteriorBlocker = true);
 
     // Create a procedural Cornell box test scene
     static Model createTestScene();
@@ -107,6 +111,15 @@ private:
                      const Material* material);
     void addBox(const float3& center, const float3& halfExtents,
                 const Material* material);
+    // Q1 blue-window fix: dark inward blocker box behind the window openings
+    // of the standalone exterior. Rays that enter the empty shell hit this
+    // instead of the sky-lit inner walls (the panes read bright blue: B/G
+    // 2.23 vs the official plate's 1.47, measured 2026-11-25). The combined
+    // interior+exterior scene does not need it (real interior present).
+    // Gated by RENDER_INTERIOR_BLOCKER=1; exterior loads only.
+    //   RENDER_BLOCKER_MIN / MAX = "x y z" (default: Bistro interior bounds)
+    //   RENDER_BLOCKER_INSET     = metres (default 0.15)
+    void addInteriorBlocker(const float3& bmin, const float3& bmax);
     void addSphere(const float3& center, float radius,
                    int segments, int stacks,
                    const Material* material);
@@ -115,6 +128,10 @@ private:
 
     std::vector<Face> m_faces;
     std::vector<VertexData> m_vertexData;
+    // Stable vertex storage for addInteriorBlocker(): m_vertexData is
+    // reserved exactly for the FBX scene (face.data[] holds raw pointers),
+    // so the blocker must not grow it. Buffer survives Model moves.
+    std::vector<VertexData> m_blockerVerts;
     std::vector<Material> m_materials;
     std::vector<LightObject> m_lightObjects;
     std::vector<ImageTexture> m_textures;

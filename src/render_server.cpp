@@ -1045,6 +1045,11 @@ GPURenderArgs RenderServer::makeRenderArgs(const ChunkTask& task, int startSampl
     // 缺了它内景整体死黑（Dd 假暗 ~20×）。Physical knobs (emission/
     // indirect/mip) come from the profile when one drove this render;
     // startup-env fallback otherwise (CLI parity).
+    // Foliage P0/P1: per-pixel albedo + coverage-aware leaf shadows. The
+    // server previously never installed RENDER_LEAF_SHADOW_TINT at all; both
+    // knobs are process-wide device symbols (like NEE_K/sRGB), set here on
+    // the single render worker before launch.
+    applyFoliageEnvFromEnv();
     applyRenderConfig(args, task.config,
                       /*sunEnvFallback=*/!task.config.sunHas,
                       /*physicalEnvFallback=*/!task.hasProfile);

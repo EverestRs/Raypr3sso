@@ -1,11 +1,12 @@
 # Raypr3sso — CUDA 路径追踪渲染器 + 浏览器实时查看
 
 **一句话**：从零实现的 CUDA 路径追踪渲染器（Disney BSDF / MIS / BVH / 波前管线 / 自研降噪与调色），
-对标 NVIDIA 官方 Bistro 渲染图逐区域校准，并通过内置的远程渲染服务在浏览器里
+对标 NVIDIA 官方 Bistro 渲染图逐区域校准（2026-11 修复 FBX UV 镜像后，曝光/调色正在重新标定），
+并通过内置的远程渲染服务在浏览器里
 **实时渐进查看**——首帧 ~0.8s，拖动环视、滚轮进出建筑，停手后 960×540@128spp 自动精修。
 
 <p>
-<img src="gallery/daylight_official_match.jpg" width="49%" alt="官方对齐渲染"/>
+<img src="gallery/uvfix_daylight.jpg" width="49%" alt="UV 修复后的白天外景验证帧"/>
 <img src="gallery/refine.gif" width="49%" alt="浏览器渐进精修演示"/>
 </p>
 
@@ -24,26 +25,26 @@
 |------|------|
 | 浏览器实时查看（拖动档 320×180@8spp） | 首帧 ~0.8s，JPEG 预览 ~130KB |
 | 渐进精修（960×540 @128spp，自适应采样 + OIDN 终帧） | ~8s 完整收敛，spp 进度条实时可见 |
-| 官方白天外景对齐（逐区域校准，README §13.13） | mean 0.98× / 街面 0.98× / R/B 1.053 vs 1.019 |
-| 内景对齐（红墙/地板/中位亮度） | 红墙 0.395 vs 官方 0.394，地板 -6% |
+| FBX UV 修复（V 轴翻转） | 招牌/菜单文字方向正确（`gallery/uvfix_evidence.jpg`） |
+| 官方白天外景对齐（逐区域校准，README §13.13） | 旧 UV 基线已归档（mean 0.98× / 街面 0.98×），LUT 已移除，重新标定中 |
+| 内景对齐（红墙/地板/中位亮度） | 旧 UV 基线：红墙 0.395 vs 官方 0.394，地板 -6%（rig 保留，UV 修复后待复核） |
 | 合并内外景浏览（双 FBX 同一 BVH，窗内外互通） | 3.9M 面 / 618 纹理，加载 ~1 分钟 |
 | 纹理 BC 压缩驻显存（内核软件解码） | 纹理显存 -80%（1.6GB），逐字节无损 |
 | 降噪 | 自研 NL-means（行并行）+ Intel OIDN 双路，能量守恒增益 |
 
 <p>
-<img src="gallery/official_comparison.jpg" width="100%" alt="官方对比"/>
+<img src="gallery/uvfix_evidence.jpg" width="100%" alt="UV 修复前后对比"/>
 </p>
 
 ## 画廊
 
 | | |
 |---|---|
-| <img src="gallery/interior_delivery.jpg" width="320"/> | <img src="gallery/daylight_delivery_v2.jpg" width="320"/> |
-| 内景交付（灯具校准 + 穿窗太阳） | 白天外景交付（黄昏 HDR 染蓝标定） |
-| <img src="gallery/combined_inside.jpg" width="320"/> | <img src="gallery/combined_street.jpg" width="320"/> |
-| 合并场景 · 室内视角（实时预览） | 合并场景 · 街面视角（实时预览） |
+| <img src="gallery/uvfix_daylight.jpg" width="400"/> | <img src="gallery/uvfix_evidence.jpg" width="400"/> |
+| UV 修复后的白天外景验证帧（旧 rig、无 LUT；早于 2026-11-25 曝光/曲线重标定） | 同机位 UV 修复前/后（MENU 牌） |
 
 交互 GIF（渐进收敛）：`gallery/refine.gif`（上图右）。
+旧交付图（镜像贴图时代）归档在 `gallery/archive_pre_uvfix/`，不再代表当前效果。
 
 ## 深入阅读
 
@@ -56,7 +57,7 @@
 
 ## 致谢
 
-- 场景资产：[Amazon Lumberyard Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro)（NVIDIA ORCA，见对比图右侧官方渲染版权属 NVIDIA）
+- 场景资产：[Amazon Lumberyard Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro)（NVIDIA ORCA；官方对比基准 `reference/official_bistro_daylight.png` 即 ORCA 发布的 `Bistro_Exterior_1.png`，CC BY 4.0）
 - 降噪：[Intel Open Image Denoise](https://www.openimagedenoise.org/)
 - three.js / OrbitControls、stb、glm、CUB
 
@@ -68,7 +69,7 @@
 
 ```
 Raypr3sso/
-├── CMakeLists.txt           # 构建文件（目标：Raypr3sso CLI + render_server）
+├── CMakeLists.txt           # 构建文件（render_core 静态库 + Raypr3sso CLI + render_server）
 ├── demo.sh                  # 一键：预检显存 → 构建 → 起服务端+页面 → 开浏览器
 ├── external/                # 第三方库 (glm, stb；可选 OIDN 预编译包)
 ├── include/                 # 公共头文件 (types.h, math_utils.h)
@@ -78,15 +79,19 @@ Raypr3sso/
 │   ├── bvh.cpp / bvh_gpu.cu          # SAH BVH 构建 + GPU Linear BVH
 │   ├── sampling.cpp                  # Disney BSDF + 重要性采样
 │   ├── render.cpp                    # CPU 后端（参考验证用）
+│   ├── cuda_tu.cu                    # 单 CUDA TU 包装（include bvh/render/wavefront）
 │   ├── render_gpu.cu                 # GPU megakernel 路径追踪
 │   ├── render_wavefront.cu           # GPU 波前管线（重排序/材质分批）
+│   ├── render_config.h               # 各渲染阶段共享的参数结构
 │   ├── image.cpp                     # 降噪 (NL-means/OIDN) + 后处理
+│   ├── image_gpu.cu                  # GPU 后处理镜像（RENDER_POST_GPU=1）
 │   ├── gpu_scene.cpp / gpu_utils.cpp # GPU 场景常驻资源 / 上传
+│   ├── http_util.cpp                 # HTTP/JSON/WebSocket 无状态工具
 │   └── render_server.cpp / render_job.cpp  # 远程渲染服务（HTTP+WS）
 ├── threejs/                 # 浏览器前端（three.js 远程客户端）
 ├── scripts/                 # 验证/标定/交付脚本（attic/ 为历史归档）
 ├── deploy/                  # systemd / nginx / Dockerfile 部署件
-├── gallery/                 # 交付渲染图与对比图
+├── gallery/                 # 当前基准图（archive_pre_uvfix/ 为镜像 UV 时代的旧交付归档）
 ├── models/                  # Bistro 模型文件（需自行下载）
 │   └── Bistro_v5_2/         # ~1.3M 面 (内景) / ~2.8M 面 (外景)
 ├── output/                  # 渲染输出
@@ -201,7 +206,7 @@ CMake 配置时自动探测 `external/oidn/oidn-*.x86_64.linux/`（解压出的�
 |--------|--------|-----|------|
 | `interior` | 1920×1080 | 4096 | Bistro 内景交付效果（含标定 rig：穿窗太阳 + 灯具增益） |
 | `interior_quick` | 1920×1080 | 320 | 内景交付效果的低 SPP 验证档 |
-| `daylight` | 1920×1061 | 2048（自适应预算） | **官方白天外景对齐**（v11 交付 rig，一键复现官方效果） |
+| `daylight` | 1920×1061 | 2048（自适应预算） | 白天外景校准基线（pre-UV rig，v11 band LUT 已移除；重新标定中） |
 | `exterior` | 1920×1080 | 320 | 黄昏外景交付（暖阳 + 串灯点亮） |
 | `counter` | 640×480 | 256 | 吧台特写（试验性） |
 | `wide` | 640×480 | 128 | 俯视全景（试验性） |
@@ -209,12 +214,15 @@ CMake 配置时自动探测 `external/oidn/oidn-*.x86_64.linux/`（解压出的�
 
 **标定 rig 随预设自动生效**（2026-10-01 起）：`interior` / `daylight` / `exterior`
 预设会把各自交付渲染所用的全部 `RENDER_*` 环境变量值（太阳方向/强度、天空缩放/染色/锥聚焦、
-ACES、WB、饱和度、split-tone、LUT 曲线/分带、OIDN、自适应采样等）安装为本进程默认值，
+ACES、WB、饱和度、split-tone、曲线、OIDN、自适应采样等）安装为本进程默认值，
 `preset` + `render` 两条命令即可复现交付效果，无需外部 env。优先级：
 **启动前显式设置的 env > 预设 rig > 内置默认**（`setenv` 命令同样可覆盖）。
 注意 sky/emission 类旋钮在模型加载时烘焙——先 `preset` 再 `create model`（顺序反了 preset 会提示重载）。
+**LUT 已移除**（2026-11-25）：v11 的 9 段亮度增益 LUT 拟合自镜像 UV 的渲染，已从所有
+preset/脚本中删除（`RENDER_GRADE_BANDS` 解析器保留）；曝光与 `RENDER_CURVE` 已在
+官方 PnP 机位基线上重标定并写入 `daylight` 预设（§13.13 末注）。
 
-### 官方白天效果一键复现
+### 白天外景基线一键复现
 
 ```bash
 ./scripts/render_bistro_official_match.sh          # 1080p 自适应 2048 预算，~30-70 分钟
@@ -226,8 +234,9 @@ render bext myargs gpu
 exit
 EOF
 ```
-等效交付基准：`output_gpu/final_daylight_v11/bistro_daylight_final_v11.png`
-（mean 0.98× 官方、facade 1.54×、R/B 1.053 vs 1.019，README §13.13）。
+输出到 `output_gpu/official_match_uvfix/`。旧 v11 交付（`output_gpu/archive_pre_uvfix/final_daylight_v11/`，
+mean 0.98× 官方、facade 1.54×、R/B 1.053 vs 1.019）是**镜像 UV 时代**的结果，
+仅作历史基线；UV 修复后的曝光/曲线已于 2026-11-25 重标定并写入预设/脚本（§13.13 末注）。
 
 ### 浏览器实时浏览（内外景合一）
 
@@ -420,7 +429,7 @@ Raypr3sso up = -reference_up
 
 ## 参考实现
 
-`reference/` 目录为 [Raym0nade](https://github.com/lemonchu/Raym0nade)（MIT，© Meng Chu & Yuchen Yang）的本地副本，纯 CPU 参考路径追踪器。**该副本不随本仓库分发**（`.gitignore` 已排除）；如需复现对比，自行克隆原项目放到 `reference/` 即可，脚本引用的路径（如 `reference/official_bistro_daylight.png`）随之就位。
+`reference/` 目录为 [Raym0nade](https://github.com/lemonchu/Raym0nade)（MIT，© Meng Chu & Yuchen Yang）的本地副本，纯 CPU 参考路径追踪器。**该副本不随本仓库分发**（`.gitignore` 已排除）；如需复现对比，自行克隆原项目放到 `reference/` 即可。官方对比基准 `reference/official_bistro_daylight.png`（NVIDIA ORCA 发布的 `Bistro_Exterior_1.png`，1920×1061，CC BY 4.0）同样不入库——从 [ORCA Bistro 页面](https://developer.nvidia.com/orca/amazon-lumberyard-bistro)下载后按此文件名放入，对比脚本即可工作。
 
 关键差异：
 
@@ -900,7 +909,7 @@ render bistro_h <args> gpu
 - **灯具通量再平衡**：逐面发射使灯 NEE 总功率降 ~2.3×（内景整体 -13%）。新增 `RENDER_FIXTURE_GAIN`（标定值 2.0，exposure 1.75）；天花板 0.649→0.543 是 lobe 真正生效、向官方（≤0.35 方向）收敛，非回归。墙 0.383 / 中位 0.453 / 过曝 2.9%，灯芯保持 1.0。
 - **SPP 实测（回答"降到 4 行不行"）**：不行。SPP 4/16/32/64 降噪后 median 0.21/0.20/0.28/0.32，相对 320 的 0.467 系统性变暗（64 仍暗 31%），而噪点指标几乎不变——**根因是低 SPP 下 raw 信号尖峰化**（能量集中于少数像素），降噪器的中位数归一化与 firefly 门把真实亮尖峰当噪声钳制。该管线可用下限在 ~128+。改进方向：门限按 SPP 自适应、鲁棒统计中位→均值混合。
 - **外景偏青 = 灰色世界 WB 的蓝增益主导**（实测 no-tint 下 WB0.4→R/B 1.45、WB0.7→1.06，即 WB 本身在制造冷暖差）。修复：`RENDER_SUN_TINT="1 0.85 0.72"` 金色太阳 + WB 回调 0.6 → 整体 R/B 1.07→1.25、G/B 0.97→1.03、阴影 R/B 1.00→1.24（青味消除，暖调阴影符合官方下午光）。
-- **MENU 镜像**：几何取证（`MESHMAP` 扩展输出面法线/UV）确认相机在牌的正面（法线·视线 +0.94）且全局镜像被排除（bistro 招牌未反）→ MenuSign 资产的面级 UV 按另一侧视角 authored。修复历程（三轮取证，最终版）：① 全局 `u'=1−u`——错，MenuSign_BaseColor 是**图集**（左半 MENU 黑板/右半踏板车），牌面只采 MENU 区（u≈[0.02,0.48]），全局镜像把采样跳到踏板车区→文字整个消失；② 按面 UV 包围盒中心镜像 u（mode 1）——文字回来但 180° 旋转（读作 "∩NƎW"，用户报"上下颠倒"）；③ u+v 双翻（mode 2）——变成水平镜像 "UИƎM"（特写渲染+与官方文字带并排对比判定）。**最终：mode 2 = v-only 镜像**（`u'=(vmin+vmax)−v`，u 不动）——特写与 1080p 双牌验读 "MENU" 正向，装饰线/菜单文字布局与官方一致。变换群推导：u-only 渲染=180° ⟹ 原图=v 镜像 ⟹ v-only=恒等。通用旋钮 `RENDER_UVFLIP_U=<子串,..>` 仍为 mode 1（u 镜像，按面包围盒中心）。注意：翻转会同时镜像法线贴图对应轴（平面牌可接受）。
+- **MENU 镜像 = 缺失 FBX V 轴翻转（2026-11 复核确认的全局根因）**：此前的按材质 V 镜像特判只是让文字碰巧可读。离线正交 UV 光栅化对比证明：MenuSign 黑板在 raw UV 下整体 180°（标题在下、菜单在上），`v'=1−v` 后与官方版面完全一致（木框/标题/菜单/装饰线全部对齐）；`Bistro_Sign_Main` 霓虹、`Shopsign` 的 "Le Petit Coin" 同样由倒置恢复正向。根因：FBX UV 为 V-up（UE4 导入时统一翻 V），而 DDS 采样按 top-down 行序，之前只有个别招牌暴露了该差异。修复：`importFbx` 对 `.fbx` 启用 `aiProcess_FlipUVs`（`RENDER_FBX_VFLIP=0` 可回退做字节级 A/B）；删除 MenuSign 按材质名的 mode-2 V 镜像特判。通用旋钮 `RENDER_UVFLIP_U=<子串,..>` 保留为按面包围盒中心镜像 U 的调试开关。CPU/GPU 共用同一套翻转后的 UV，法线贴图/切线基随之一致。**基于镜像 UV 标定的 v11 band LUT 已删除，旧交付归档（见 §13.6 前注）**。
 
 ### 13.5 SPP 自适应降噪器（2026-09-15：低 SPP 系统性变暗修复）
 
@@ -941,11 +950,17 @@ render bistro_h <args> gpu
 
 ### 13.6 白天外景标定（2026-09-17：对齐官方白天参考图）
 
+> **历史章节（pre-UV）**：13.6–13.13 的标定与交付都完成于 FBX UV 镜像 bug 修复前
+> （贴图上下镜像）。以下数值、指标和交付图仅作历史记录，不能作为当前基线。
+> v11 band LUT 已于 2026-11-25 删除，旧图归档在 `gallery/archive_pre_uvfix/` 与
+> `output_gpu/archive_pre_uvfix/`。UV 修复见 §13.4；修复后的基准脚本见
+> `scripts/render_bistro_official_match.sh` 与 `scripts/ab_daylight_480p.sh`。
+
 用户提供官方**白天**外景渲染图（1920×1061），要求白天效果与官方一致。标定过程与结论：
 
 **官方白天基准**（从参考图实测）：median 0.349 / mean 0.404 / 过曝 0.02% / R/B 1.019（中性白平衡）；地面亮（cobbleFg 0.69、sunlit 0.75）但**立面深绿暗**（0.19）、阴影偏蓝（shadow R/B 0.76）、雨棚 0.22。构图：相机在街道对面**人眼高度**（Vespa 中心 (0.533,0.585)、横幅/路牌/两块菜单牌为地标），路缘弧线占画面下 1/4。
 
-**最终白天配置**（1080p@320，交付 `output_gpu/daylight/final2/`）：
+**最终白天配置**（1080p@320，交付 `output_gpu/archive_pre_uvfix/daylight/final2/`）：
 
 ```
 RENDER_SUN_AZ=-90 RENDER_SUN_EL=55 RENDER_SUN_INT=12 RENDER_SUN_TINT="1 0.95 0.88"
@@ -965,7 +980,7 @@ RENDER_TONEMAP=aces RENDER_SKY_FOCUS_DIM=0.05 RENDER_SKY_FOCUS_CONE=15
 4. **曝光逻辑反转**：黄昏配置是"强环境+低曝光"；白天官方是"强太阳+弱天光+高曝光"（INT12/exp0.85 对比黄昏 INT12/exp0.6——太阳弱、天光更弱、曝光抬高保住地面纹理不死白）。
 5. **相机拟合方法论**：NCC 坐标下降会被明暗模式误导（与构图无关）；地标最小二乘会因世界坐标不可靠而退化。**有效路径 = 程序化地标检测（Vespa 蓝色 blob 连通域）+ 逐轴单参数视觉批**：camE→k5（z 避开桩列）→n2（高度 3.2+俯角 0.11 定垂直构图）→yaw -0.09 定水平。
 
-**交付文件**：最终白天外景 `output_gpu/render_bistro_exterior/render_20260917_112407.png`（1080p@320，源 `output_gpu/daylight/final2/`）；牌子特写验证 `board_close2/`；官方对比图 `/tmp/audit/text_sbs2.png`。
+**交付文件**：最终白天外景 `output_gpu/archive_pre_uvfix/render_bistro_exterior/render_20260917_112407.png`（1080p@320，源 `output_gpu/archive_pre_uvfix/daylight/final2/`）；牌子特写验证 `board_close2/`；官方对比图 `/tmp/audit/text_sbs2.png`。
 
 **已知残差（如实记录）**：① 立面亮度仍 ~1.7× 于官方深绿——根因是仓库自带 `san_giuseppe_bridge_4k.hdr` 是黄昏 HDR，暖灰天光无论怎么染蓝/压暗都替代不了真白天 HDRI（尝试过程见下）；② 左侧菜单牌朝向与官方不同（其 MENU 面朝向另一侧，本相机看到空白背板——实例朝向差异，非贴图 bug）；③ 灯丝灯泡比官方略大（bloom 足迹）。**换一张真白天 HDRI（如 sunny_sky 类）作为 sky 参数即可进一步逼近官方**。
 
@@ -1075,9 +1090,9 @@ RENDER_TONEMAP=aces RENDER_SKY_FOCUS_DIM=0.05 RENDER_SKY_FOCUS_CONE=15
 
 **新旋钮**：`RENDER_SATURATION`（显示域饱和度，image.cpp 此前声明未实现，本轮补上；1.0=关闭保证历史渲染零回归）；`RENDER_SKY_BACKAZ`（方位角压暗中心，sun-az 约定，修正原硬编码中心偏移 90° 的问题）；`RENDER_CURVE="x0,y0 ..."`（显示域亮度对比度曲线，Fritsch–Carlson 单调三次 Hermite，1024 项 LUT，image.cpp 新增——官方的"压中间调、保高光"调色任何全局 sun/sky 旋钮都无法复现：实测阳光街面/中位数比值官方 2.31，物理调参上限 ~1.7。该曲线逐像素沿自身亮度缩放、不动色相；默认关闭零回归）。
 
-**定稿配置**（scripts/render_bistro_final_daylight.sh）：`qwantani_yaw55_4k.hdr`（正午天偏航旋转），SKY_SCALE=0.6 SKY_TINT="0.88 0.97 1.12"（蓝天光→官方蓝阴影）HORIZON=0.5 HTRANS=0.6，SUN az=-90 el=55 int=14 tint"1 0.93 0.83"（微金），FOCUS_DIM=0.999 CONE=12（太阳锥杀），EMISSION_SCALE=0.008，ACES + WB0.2 + SATURATION1.2 + exp0.70 + CURVE"0,0 0.40,0.35 0.66,0.81 1,1"，自适应 2048/0.02。480p 标定余量：median 0.347/街面 0.807/雨棚 0.226（官方 0.349/0.808/0.212）；立面 ~1.7×（GI 分布残差，如实保留）。
+**定稿配置**（scripts/attic/pre_uvfix/render_bistro_final_daylight.sh）：`qwantani_yaw55_4k.hdr`（正午天偏航旋转），SKY_SCALE=0.6 SKY_TINT="0.88 0.97 1.12"（蓝天光→官方蓝阴影）HORIZON=0.5 HTRANS=0.6，SUN az=-90 el=55 int=14 tint"1 0.93 0.83"（微金），FOCUS_DIM=0.999 CONE=12（太阳锥杀），EMISSION_SCALE=0.008，ACES + WB0.2 + SATURATION1.2 + exp0.70 + CURVE"0,0 0.40,0.35 0.66,0.81 1,1"，自适应 2048/0.02。480p 标定余量：median 0.347/街面 0.807/雨棚 0.226（官方 0.349/0.808/0.212）；立面 ~1.7×（GI 分布残差，如实保留）。
 
-**交付记录（2026-09-23，`output_gpu/final_daylight/render_20260923_155832.png`，1920×1061，有效 2026spp+降噪，31min）**：median 0.380（官方 0.349，+8.9%）、**街面 0.801（官方 0.808，0.991）**、顶部 0.950、雨棚 1.268、立面 2.035（GI 残差）、Vespa 1.531、R/B 1.071（官方 1.019）、过曝 0.20%、噪点 hf_flat 0.0160——**图面无可见 MC 噪点**（对比：此前 320spp 交付有明显色噪）。ADAPTSTAT avg=2026/2048（2% RSE 下该场景难像素占绝对多数，早停 1.1%）；DENOISE 死区 energyGain=1.0 无亮度漂移。
+**交付记录（2026-09-23，`output_gpu/archive_pre_uvfix/final_daylight/render_20260923_155832.png`，1920×1061，有效 2026spp+降噪，31min）**：median 0.380（官方 0.349，+8.9%）、**街面 0.801（官方 0.808，0.991）**、顶部 0.950、雨棚 1.268、立面 2.035（GI 残差）、Vespa 1.531、R/B 1.071（官方 1.019）、过曝 0.20%、噪点 hf_flat 0.0160——**图面无可见 MC 噪点**（对比：此前 320spp 交付有明显色噪）。ADAPTSTAT avg=2026/2048（2% RSE 下该场景难像素占绝对多数，早停 1.1%）；DENOISE 死区 energyGain=1.0 无亮度漂移。
 
 **渲染过程事故记录（工具教训）**：compare 脚本的 side-by-side 输出曾因 shell glob 展开覆盖同名输入 PNG（毁了一张 35 分钟成图）——已在 scripts/compare_official.py 加防覆盖保护，render 脚本改为显式取最新文件。
 
@@ -1091,13 +1106,13 @@ RENDER_TONEMAP=aces RENDER_SKY_FOCUS_DIM=0.05 RENDER_SKY_FOCUS_CONE=15
 3. **官方影向测量**（官方图阴影指向右下 = 世界 +z 且朝相机 -x）：官方太阳在建筑**后上方偏右**（az≈-45~-60），不是 13.6 定的 az=-90。az=-90 时 el55 的太阳越过屋顶把平台/Vespa/灌木全部打爆（官方这些都在建筑阴影里，只有前景街面受光）。
 4. bloom 仅 +0.4% 亮度（排除）；天空强度/树荫透过对泛白影响甚微（排除）；Vespa 泛白 = 强白光照射（太阳金色调+街面暖反弹）把蓝色冲到灰白。
 
-**修复（scripts/render_bistro_final_daylight.sh v3 配置）**：
+**修复（scripts/attic/pre_uvfix/render_bistro_final_daylight.sh v3 配置）**：
 - **太阳 az=-90→-50**（天图太阳盘同步偏航旋转到新方位，锥杀继续生效）：建筑自然遮住平台/灌木/Vespa，前景街面保持受光，影向与官方一致（右下）。
 - **太阳色温中性化**（"1 0.93 0.83"→"1 0.96 0.90"）+ **天光染蓝加强**（SKY_TINT "0.65 0.88 1.45"）：Vespa 从灰白恢复蓝调（R/G/B 由 0.34/0.34/0.34 转为 0.34/0.35/0.38 蓝主导）。
 - **调色**：饱和度 1.5（实现 image.cpp 的 saturationBoost 死代码）、亮度对比度曲线（阴影压暗+高光肩部，RENDER_CURVE 单调三次 LUT）、WB 0.15、曝光 0.78。
 - 新增旋钮：`RENDER_BLOOM`（bloom 开关，取证用）、`RENDER_LEAF_SHADOW_TINT`（树荫透过率，本场景实测不为主因）、`RENDER_SKY_BACKAZ`（方位压暗中心）。
 
-**v4 交付记录（`output_gpu/final_daylight_v4/bistro_daylight_final_v4.png`，1920×1061，有效 2028spp+降噪，31min）**：cobbleFg 0.811（官方 0.808，1.004）、awning 1.128、R/B 1.036、mean 0.396、无噪点；发白/Vespa 灰白/雨棚漂白三项已修。残差：立面 ~1.8×、Vespa 银蓝偏浅、雨棚比官方暗、median 0.266 vs 0.349。
+**v4 交付记录（`output_gpu/archive_pre_uvfix/final_daylight_v4/bistro_daylight_final_v4.png`，1920×1061，有效 2028spp+降噪，31min）**：cobbleFg 0.811（官方 0.808，1.004）、awning 1.128、R/B 1.036、mean 0.396、无噪点；发白/Vespa 灰白/雨棚漂白三项已修。残差：立面 ~1.8×、Vespa 银蓝偏浅、雨棚比官方暗、median 0.266 vs 0.349。
 
 ### 13.12 阴影区照明配比 + 降噪器纹理损失（2026-09-24，用户三轮反馈驱动）
 
@@ -1110,12 +1125,12 @@ RENDER_TONEMAP=aces RENDER_SKY_FOCUS_DIM=0.05 RENDER_SKY_FOCUS_CONE=15
 - **albedo 高频细节回注**：`RENDER_DENOISE_DETAIL`（0=关，交付 1.2）——G-buffer 首击 albedo 是无噪声的，其高频残差（albedo−3×3 均值）是纯纹理，按通道乘法回注到降噪后辐射（四 AOV 线性可加，逐 AOV 施加等价于对总和施加）。
 - **分区冷暖分级**：`RENDER_SPLIT_WARM`/`RENDER_SPLIT_COOL`（0=关）——官方白天配色的结构特征是"暖阳+冷影"，全局 WB/太阳色温无法复现（调暖太阳会重新暖化阴影反弹、把蓝漆冲灰）。实现在 gammaCorrect 末尾按亮度 smoothstep(0.15..0.75) 分区：高光 R×(1+w·s)/B×(1-0.6w·s)，阴影 B×(1+u·(1-s))/R×(1-0.6u·(1-s))。交付 w=0.08/u=0.12。
 
-**v9 交付（`output_gpu/final_daylight_v9/bistro_daylight_final_v9.png`，1920×1061，有效 2026spp+降噪）**：v8 反馈"整体偏蓝"（全局 R/B 0.80）后重平衡——天光蓝染减弱（"0.60 0.84 1.50"→"0.80 0.92 1.22"）、太阳加暖（"1 0.85 0.70"）、WB 0.3、加分区冷暖分级（w0.08/u0.12）。结果：**全局 R/B 0.960（官方 1.019，蓝色偏色消除）**、街面 R/B 转暖、cobbleFg 1.034×、雨棚 0.956×、立面 1.505×（持续 GI 残差）、Vespa/平台偏暗（0.66/0.80×，建筑遮阳重于官方树影斑驳的结构差异）、median 0.267 vs 0.349。v9 配置在 v8 基础上：SKY_SCALE=2.3 SKY_TINT="0.80 0.92 1.22" SUN_TINT="1 0.85 0.70" WB0.3 + 分级。
+**v9 交付（`output_gpu/archive_pre_uvfix/final_daylight_v9/bistro_daylight_final_v9.png`，1920×1061，有效 2026spp+降噪）**：v8 反馈"整体偏蓝"（全局 R/B 0.80）后重平衡——天光蓝染减弱（"0.60 0.84 1.50"→"0.80 0.92 1.22"）、太阳加暖（"1 0.85 0.70"）、WB 0.3、加分区冷暖分级（w0.08/u0.12）。结果：**全局 R/B 0.960（官方 1.019，蓝色偏色消除）**、街面 R/B 转暖、cobbleFg 1.034×、雨棚 0.956×、立面 1.505×（持续 GI 残差）、Vespa/平台偏暗（0.66/0.80×，建筑遮阳重于官方树影斑驳的结构差异）、median 0.267 vs 0.349。v9 配置在 v8 基础上：SKY_SCALE=2.3 SKY_TINT="0.80 0.92 1.22" SUN_TINT="1 0.85 0.70" WB0.3 + 分级。
 - **mcVar 快照修正**：`filterVar` 会用 3×3 空间方差（E2−E²）覆盖渲染器的 MC 采样方差——空间方差在纹理区**任何 spp 都很高**（纹理是信号不是噪声），方差引导混合因此被钉死在 1。修复：filterVar 前快照真 MC 方差（mcVar），随 AOV 一起归一化，混合改用真采样噪声（filterRadiance 新增 mcVar 参数）。
 
-**v8 交付（`output_gpu/final_daylight_v8/bistro_daylight_final_v8.png`，1920×1061，有效 2028spp+降噪）**：v11 平衡配置（az=-50 el=55 int=14 tint"1 0.90 0.80"、SKY_SCALE=2.6 SKY_TINT"0.60 0.84 1.50"、INDIRECT_SCALE=0.6、ACES+WB0.25+SAT1.8+exp0.70+CURVE、自适应 2048/0.02）。区域对比：Vespa (0.24,0.28,0.39) 蓝色清晰可见（v4 时是银灰）、立面 1.47×（原 1.76×）、灌木 1.59×（原 1.83×）、平台 0.70×（原 1.85×——本配置平台从过亮转为略暗，与官方树影斑驳的平台接近度提升）、街面 1.12×、R/B 0.80（整体仍偏冷——强蓝天光的代价）。**遗留**：立面/门框仍 1.5-2×（反弹+缺 AO 的 GI 残差）、整体偏冷、Vespa 浅蓝 vs 官方浓蓝。纹理梯度 0.28× 的根因在降噪器之外（官方的锐利微阴影/AO/mip 级过滤），降噪器侧已交付方差混合+细节回注两个旋钮。
+**v8 交付（`output_gpu/archive_pre_uvfix/final_daylight_v8/bistro_daylight_final_v8.png`，1920×1061，有效 2028spp+降噪）**：v11 平衡配置（az=-50 el=55 int=14 tint"1 0.90 0.80"、SKY_SCALE=2.6 SKY_TINT"0.60 0.84 1.50"、INDIRECT_SCALE=0.6、ACES+WB0.25+SAT1.8+exp0.70+CURVE、自适应 2048/0.02）。区域对比：Vespa (0.24,0.28,0.39) 蓝色清晰可见（v4 时是银灰）、立面 1.47×（原 1.76×）、灌木 1.59×（原 1.83×）、平台 0.70×（原 1.85×——本配置平台从过亮转为略暗，与官方树影斑驳的平台接近度提升）、街面 1.12×、R/B 0.80（整体仍偏冷——强蓝天光的代价）。**遗留**：立面/门框仍 1.5-2×（反弹+缺 AO 的 GI 残差）、整体偏冷、Vespa 浅蓝 vs 官方浓蓝。纹理梯度 0.28× 的根因在降噪器之外（官方的锐利微阴影/AO/mip 级过滤），降噪器侧已交付方差混合+细节回注两个旋钮。
 
-**Vespa 银色问题专项取证（v4 交付后用户二次反馈"蓝色完全看不到，变成反光的银色"）**：gbuffer 证实 Vespa 材质读取正确（baseColor 蓝、rough 0.5、metal 0.03、F0 0.04）；三轮 AOV 通道分解定案：v4 配置下 Vespa 处于建筑阴影（Dd≈0），其照明**几乎全部由暖色街面反弹（Id，R 通道主导）构成**——金色调太阳晒暖的街面把暖光弹回 Vespa 蓝色漆面，叠加 ACES 高光去饱和，显示为银灰。天光（蓝）本应对冲，但街道峡谷遮挡使其到达量不足。**修复路径**：① 太阳色温中性化（"1 0.90 0.80"）切断暖弹来源；② **天光加强（RENDER_SKY_SCALE 1.3-1.6×）+ 染蓝**——让 Vespa 的峡谷天光照明压过暖弹，B 通道重新主导；③ 饱和度 1.6-1.8。实测排除项：BACKDIM/tanh/更低 SKY_SCALE（无效或方向错）；强暖阳（街面更暖但 Vespa 反弹 R 回弹，回退）。**结果（v6 交付 `output_gpu/final_daylight_v6/bistro_daylight_final_v6.png`）**：Vespa body (0.356,0.361,0.420) B 1.18×R、rear (0.343,0.360,0.449) B 1.31×R——蓝调清晰可见（对比官方 rear (0.232,0.374,0.516)，G/B 已贴近，R 仍高——暖弹残差）；街面 (0.80,0.80,0.86)、雨棚红可见、无噪点。
+**Vespa 银色问题专项取证（v4 交付后用户二次反馈"蓝色完全看不到，变成反光的银色"）**：gbuffer 证实 Vespa 材质读取正确（baseColor 蓝、rough 0.5、metal 0.03、F0 0.04）；三轮 AOV 通道分解定案：v4 配置下 Vespa 处于建筑阴影（Dd≈0），其照明**几乎全部由暖色街面反弹（Id，R 通道主导）构成**——金色调太阳晒暖的街面把暖光弹回 Vespa 蓝色漆面，叠加 ACES 高光去饱和，显示为银灰。天光（蓝）本应对冲，但街道峡谷遮挡使其到达量不足。**修复路径**：① 太阳色温中性化（"1 0.90 0.80"）切断暖弹来源；② **天光加强（RENDER_SKY_SCALE 1.3-1.6×）+ 染蓝**——让 Vespa 的峡谷天光照明压过暖弹，B 通道重新主导；③ 饱和度 1.6-1.8。实测排除项：BACKDIM/tanh/更低 SKY_SCALE（无效或方向错）；强暖阳（街面更暖但 Vespa 反弹 R 回弹，回退）。**结果（v6 交付 `output_gpu/archive_pre_uvfix/final_daylight_v6/bistro_daylight_final_v6.png`）**：Vespa body (0.356,0.361,0.420) B 1.18×R、rear (0.343,0.360,0.449) B 1.31×R——蓝调清晰可见（对比官方 rear (0.232,0.374,0.516)，G/B 已贴近，R 仍高——暖弹残差）；街面 (0.80,0.80,0.86)、雨棚红可见、无噪点。
 
 
 
@@ -1131,11 +1146,11 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 
 **3) 终段去斑**(`image.cpp`,`RENDER_DESPECKLE=<thresh>`,默认 0.20,0=关):gamma 后显示域单遍 3×3 中值替换色度离群点。降噪器的边缘感知权重会保护高对比边界上的残余噪点(灯泡晕/植被边),该 pass 专杀此类孤立离群点。实测 256spp:speckle −56%、noise90 −21%;阈值-细节权衡曲线(0.10→细节 71%/0.20→88%/0.30→94%)已实测,0.20 为拐点。
 
-**消噪配方(交付)**:`RENDER_ADAPTIVE_SPP=1 + spp=1024(预算)` + 默认去斑 + 降噪器。1080p 终图见 output_gpu/final_noise/。
+**消噪配方(交付)**:`RENDER_ADAPTIVE_SPP=1 + spp=1024(预算)` + 默认去斑 + 降噪器。1080p 终图见 output_gpu/archive_pre_uvfix/final_noise/。
 
 ### 13.13 官方配色结构特征：P1-P4 全实现（2026-09-27，用户四轮反馈驱动）
 
-用户要求"每个地方的颜色和官方一样"，方案 P1-P4 全部落地（`scripts/render_final_v10.sh` 一键复现，交付 `output_gpu/final_daylight_v11/bistro_daylight_final_v11.png`）：
+用户要求"每个地方的颜色和官方一样"，方案 P1-P4 全部落地（`scripts/attic/pre_uvfix/render_final_v10.sh` 一键复现，交付 `output_gpu/archive_pre_uvfix/final_daylight_v11/bistro_daylight_final_v11.png`）：
 
 **P1 日光分离 AOV（`sunMask` 通道）**：`PerPixelData.sunMask` + kernel 累加深度-0 太阳贡献（锥抖动经阴影射线平均=天然软阴影 matte）+ 宿主读回 + console→`Photo.sunMask`。`RENDER_DUMPAOV` 导出 `sunmask.f32`。实测 mean sunliness 0.193，可视化确认阳光/阴影分区正确。
 
@@ -1149,9 +1164,11 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 
 **P4c OIDN 集成（`RENDER_OIDN=1`）**：external/oidn/ 预编译 v2.2.0（CMake 自动探测+RPATH），RT 滤镜 CPU 设备，albedo+normal 引导，HDR 输入。**关键**：放在自研滤波之前喂原始 AOV（单次降噪）——双重降噪纹理梯度 0.0101，单次 0.0239（2.4× 保留）。
 
-**P4d LUT 亮度分带（`RENDER_GRADE_BANDS`）**：`scripts/make_lut_grade.py` 按亮度 9 带中位数增益拟合（抗内容错位），管线 gammaCorrect 末段分段线性施加。因 grade 是最后一步无下游，**离线对成图施加新 bands ≡ 重渲**（省 70 分钟）：v10→v11 median 0.270→0.306、mean 0.397（官方 0.404）、street 0.98×。
+**P4d LUT 亮度分带（`RENDER_GRADE_BANDS`；标定值已于 2026-11-25 移除）**：`scripts/make_lut_grade.py` 按亮度 9 带中位数增益拟合（抗内容错位），管线 gammaCorrect 末段分段线性施加。因 grade 是最后一步无下游，**离线对成图施加新 bands ≡ 重渲**（省 70 分钟）：v10→v11 median 0.270→0.306、mean 0.397（官方 0.404）、street 0.98×。该 LUT 拟合自镜像 UV 的渲染，已从所有 preset/脚本删除；解析与实现保留，待 UV 修复后重新拟合。
 
-**v11 交付指标**：R/B 1.053（官方 1.019）、mean 0.98×、median 0.88×、street 0.98×、awning 0.81×、facade 1.54×（GI 残差）、Vespa 蓝色清晰 0.77×、hf_flat 0.022（无可见噪点）。**遗留**：facade 1.5×（纯反弹 GI 分布，需更强 AO 或官方 rig）、Vespa 饱和度浅于官方浓蓝、整体仍略冷略暗——均为 rig/几何级差异，配色结构（暖阳冷影+各固有色分区）已按官方特征实现。
+**v11 交付指标（pre-UV 历史值；LUT 已移除）**：R/B 1.053（官方 1.019）、mean 0.98×、median 0.88×、street 0.98×、awning 0.81×、facade 1.54×（GI 残差）、Vespa 蓝色清晰 0.77×、hf_flat 0.022（无可见噪点）。**遗留**：facade 1.5×（纯反弹 GI 分布，需更强 AO 或官方 rig）、Vespa 饱和度浅于官方浓蓝、整体仍略冷略暗——均为 rig/几何级差异，配色结构（暖阳冷影+各固有色分区）已按官方特征实现。
+
+**2026-11-25 UV 修复后状态**：FBX V 翻转（§13.4）改变了所有贴图采样，上述数字不再适用；v11 LUT 已删除，交付图/脚本归档（`output_gpu/archive_pre_uvfix/`、`scripts/attic/pre_uvfix/`）。重新标定（2026-11-25）：在 PnP 官方机位、修正 UV、480p/320spp 与真实后处理链上扫描曝光×单调曲线，定稿 **exposure 0.6535 + 9 点 `RENDER_CURVE`**（见 `kDaylightRig`）。实测 median 0.345（官方 0.349）、cobble 0.814（0.808）、awning 0.207（0.212）、top 0.345（0.312），zone MAE 0.049；facade 0.242（官方 0.137）与 Vespa 0.253（0.351）是固有色/光照残差——二者基础亮度重叠且修正方向相反，纯亮度曲线无解，需材质/GI 级调整。LUT 未重拟合，当前不需要。
 
 ### 13.14 GPU 后处理管线 + OIDN CUDA 设备 + fast_math 开关（2026-11-22）
 
@@ -1166,6 +1183,21 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 组合验证：`RENDER_POST_GPU=1 + RENDER_OIDN=1 + RENDER_OIDN_DEVICE=gpu` 单管线全通（POSTGPU 173ms 含 OIDN GPU 滤波）。`render_server` 同步编译 image_gpu.cu，渐进预览链（每 chunk 边界的 `encodePreview`）与精修终帧直接受益。
 
 **独立代码审计（交付当轮，22 项逐项对照 CPU 语义）**：发现并修复 3 处——① P0：sunliness 缓冲在 `DoDenoise` 关闭时未写入但被 `kGamma` 按指针非空消费（垃圾显存），改用 `sunlinessReady` 标志门控（与 CPU 的 `sunliness.empty()` 回退 luma 键语义对齐）；② P1：`photo.oidnColor` host 副本原在 OIDN 后立即赋值（缺 AO/energyGain 乘子且中途失败残留旧值），改为最终回传段从 device 同步（与 CPU 原地修改语义一致，失败回退路径零残留）；③ P2：回传段半更新态以注释标注（概率极低，接受）。修复后回归：常规 A/B 100% 像素一致（maxdiff 1），`RENDER_DENOISE=0 + RENDER_SPLIT_KEY=sun` 组合 100% 一致且 maxdiff 0。已核对一致项 19 个（NL-means 全权重项、firefly 双门、AO hash/tap、detail、energyGain r320 死区、WB/bloom/gamma/despeckle/FXAA/emission/重组、抽样 stride、缓冲生命周期无泄漏、server encodePreview 衔接、CMake 覆盖、符号一致性）。已知限制：DevBuf 每次调用全量 cudaMalloc/Free（约 0.3KB/px），server 逐 chunk 调用时有毫秒级开销，跨 chunk 缓存列为后续优化项。
+
+### 13.15 Foliage P0/P1：逐像素叶色 + 覆盖率感知冠层阴影（2026-11-26）
+
+背景：吊篮叶片仍"塑料/荧光绿"。取证发现两个实现问题：
+
+1. `RENDER_FOLIAGE_*` 原先乘在 `baseColorFactor` 上，但 12 个 `Foliage_*` 材质都是 `bc=tex`（factor 为白色），去饱和对白色 factor 是空操作；荧光感其实来自贴图色 + 过曝高光（吊篮区 G>0.6 像素 22% vs 官方 8%，饱和度反而更低 0.27 vs 0.35）。
+2. 阴影射线对 alphaCutout 是二值判定（过滤后 alpha<0.5 全透、≥0.5 全挡）。480p 下吊篮仅 ~30px，mip 平均 alpha 落在 0.5 附近，冠层几乎不产生自阴影。
+
+实现：
+
+- `GPUMaterialBuffer::foliage`：load 时按名称标记（12 个材质；`Plantpots` 不含 "foliage/leaves/flowers/hedge/bush/grass" 关键词，不误标）。`gpu_getHitInfo` 对 foliage 逐像素做 luma 保持的 sat/gain/tint 变换，并同步作用于降噪器的 level-0 albedo guide。
+- `RENDER_LEAF_TRANSMISSION`：覆盖率感知阴影——每张叶卡 `T *= (1-alpha) + alpha*transmission`（alpha 为 mip 过滤后的覆盖率），替代二值分支。未设置时旧路径字节级不变；`-1` 显式强制旧路径（A/B 诊断）。
+- `applyFoliageEnvFromEnv()`：统一解析 `RENDER_FOLIAGE_*` / `RENDER_LEAF_*`，console 与服务端共用（服务端此前从未安装 `RENDER_LEAF_SHADOW_TINT`）。
+
+定版（`kDaylightRig`）：ALBEDO 0.45 / SAT 1.30 / TINT 0.90 0.97 1.08 / TRANSMISSION 0.20。480p 实测吊篮：饱和度 0.27→0.28、过曝像素（G>0.6）22%→18%；P1 的差分集中在冠层（0.58% 像素，均值 0.004），480p 下收益有限（mip 已把叶间空隙平均掉），主要收益在 1080p+ 的冠层自阴影与叶间层次。残留：叶片高光仍比官方亮——缺 P2 薄片透射瓣 / P3 法线弯曲。
 
 ## 许可证
 

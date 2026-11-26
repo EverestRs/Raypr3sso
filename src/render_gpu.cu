@@ -7,6 +7,7 @@
 // disabled so the device linker keeps the sm_70 PTX).
 #include "../include/math_utils.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 // isnan/isinf are available from CUDA math headers implicitly
@@ -212,6 +213,66 @@ void applyRenderConfig(GPURenderArgs& args, const RenderConfig& config,
 __device__ float d_leafShadowTint = 1.0f;
 void setLeafShadowTint(float t) { cudaMemcpyToSymbol(d_leafShadowTint, &t, sizeof(float)); }
 
+// ---- Foliage P0/P1 (2026-11-26) ----
+// Leaf cards are textured and their material factor is white, so the old
+// factor-side RENDER_FOLIAGE_* knobs could not change the visible leaf
+// colour (the baskets stayed neon green). The transform now runs per pixel
+// on the sampled albedo, gated by GPUMaterialBuffer::foliage (name match at
+// load; "Plantpots" is deliberately not flagged).
+__device__ float d_foliageSat = 1.0f;    // chroma retention [0,2]
+__device__ float d_foliageGain = 1.0f;   // albedo gain
+__device__ float d_foliageTintR = 1.0f;  // linear-RGB tint
+__device__ float d_foliageTintG = 1.0f;
+__device__ float d_foliageTintB = 1.0f;
+// 0 = identity: skip the transform entirely so scenes without foliage knobs
+// stay byte-identical to the pre-P0 build.
+__device__ int d_foliageOn = 0;
+// Coverage-aware canopy shadows. Off (0) keeps the legacy binary alpha test
+// (mip-averaged alpha < 0.5 passes with the hole tint, >= 0.5 blocks).
+// RENDER_LEAF_TRANSMISSION switches it on: per foliage card
+// T *= (1-alpha) + alpha*transmission — filtered canopies then self-shadow
+// smoothly instead of leaking all the sun through mip-averaged "holes".
+__device__ int d_leafCoverage = 0;
+__device__ float d_leafTransmission = 0.3f;
+
+void applyFoliageEnvFromEnv() {
+    auto envf = [](const char* name, float dflt) {
+        const char* v = std::getenv(name);
+        return v ? std::strtof(v, nullptr) : dflt;
+    };
+    float sat = envf("RENDER_FOLIAGE_SAT", 1.0f);
+    sat = fminf(fmaxf(sat, 0.0f), 2.0f);   // >1 boosts chroma (the plate's
+                                           // baskets are MORE saturated than
+                                           // the raw texture under 480p mips)
+    float gain = fmaxf(envf("RENDER_FOLIAGE_ALBEDO", 1.0f), 0.0f);
+    float tr = 1.0f, tg = 1.0f, tb = 1.0f;
+    if (const char* v = std::getenv("RENDER_FOLIAGE_TINT"))
+        std::sscanf(v, "%f %f %f", &tr, &tg, &tb);
+    float leafTint = fmaxf(envf("RENDER_LEAF_SHADOW_TINT", 1.0f), 0.0f);
+    // Coverage-aware mode is opt-in: any explicit value enables it, so an
+    // absent knob leaves the legacy path byte-identical. -1 forces the
+    // legacy binary path (A/B diagnostics even when a rig sets the knob).
+    int coverage = 0;
+    float transmission = d_leafTransmission;
+    if (const char* v = std::getenv("RENDER_LEAF_TRANSMISSION")) {
+        const float raw = std::strtof(v, nullptr);
+        if (raw >= 0.0f) {
+            transmission = fminf(fmaxf(raw, 0.0f), 1.0f);
+            coverage = 1;
+        }
+    }
+    cudaMemcpyToSymbol(d_leafShadowTint, &leafTint, sizeof(float));
+    int foliageOn = (sat != 1.0f || gain != 1.0f || tr != 1.0f || tg != 1.0f || tb != 1.0f);
+    cudaMemcpyToSymbol(d_foliageOn, &foliageOn, sizeof(int));
+    cudaMemcpyToSymbol(d_foliageSat, &sat, sizeof(float));
+    cudaMemcpyToSymbol(d_foliageGain, &gain, sizeof(float));
+    cudaMemcpyToSymbol(d_foliageTintR, &tr, sizeof(float));
+    cudaMemcpyToSymbol(d_foliageTintG, &tg, sizeof(float));
+    cudaMemcpyToSymbol(d_foliageTintB, &tb, sizeof(float));
+    cudaMemcpyToSymbol(d_leafCoverage, &coverage, sizeof(int));
+    cudaMemcpyToSymbol(d_leafTransmission, &transmission, sizeof(float));
+}
+
 // P4b: exact sRGB EOTF for baseColor textures (RENDER_SRGB_EXACT=1). The
 // legacy powf(2.2) is an approximation; the official pipeline uses the true
 // piecewise sRGB transfer. Default 0 = pow2.2 (calibrated/zero-regression).
@@ -226,6 +287,17 @@ __device__ __forceinline__ float3 gpu_toLinear(float3 c) {
     return (d_srgbExact != 0)
         ? make_float3(gpu_srgbToLinear1(c.x), gpu_srgbToLinear1(c.y), gpu_srgbToLinear1(c.z))
         : make_float3(powf(c.x, 2.2f), powf(c.y, 2.2f), powf(c.z, 2.2f));
+}
+
+// Per-pixel foliage albedo transform (P0). Saturation acts on the texture
+// colour (the factor is white), so this is the only place the knobs bite.
+__device__ __forceinline__ float3 gpu_tuneFoliageAlbedo(float3 c) {
+    const float lum = c.x * 0.2126f + c.y * 0.7152f + c.z * 0.0722f;
+    float3 o = make_float3(lum, lum, lum) + (c - make_float3(lum, lum, lum)) * d_foliageSat;
+    o.x *= d_foliageTintR * d_foliageGain;
+    o.y *= d_foliageTintG * d_foliageGain;
+    o.z *= d_foliageTintB * d_foliageGain;
+    return make_float3(fmaxf(o.x, 0.0f), fmaxf(o.y, 0.0f), fmaxf(o.z, 0.0f));
 }
 
 // Average samples per pixel actually traced by the last GPU render
@@ -1064,27 +1136,13 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
     float2 uv = make_float2(
         w * uv0.x + hit.u * uv1.x + hit.v * uv2.x,
         w * uv0.y + hit.u * uv1.y + hit.v * uv2.y);
-    // Per-material UV mirror (RENDER_UVFLIP_U / MenuSign). Mirror about the
-    // FACE's own UV-bbox center: the MenuSign boards sample only the MENU
-    // half of the atlas (u~[0.02,0.48]), and a global u'=1-u would jump
-    // them to the scooter half (wrong content). Mode 1 = u mirror (generic
-    // knob). Mode 2 = V mirror — close-up forensics: the MenuSign face UVs
-    // are authored V-flipped for this viewing side (u-only render read the
-    // text rotated 180, u+v render read it horizontally mirrored; v-only is
-    // the identity that yields upright readable "MENU"). Faces that span the
-    // full [0,1] reduce to the old global mirror. NOTE: the flip also
-    // mirrors the normal map's x (mode 1) or y (mode 2) — fine for flat
-    // signage.
+    // Per-material UV mirror (RENDER_UVFLIP_U): mirror U about the FACE's own
+    // UV-bbox center, so atlas-island signs stay in their island. FBX V-axis
+    // convention is handled once at import (aiProcess_FlipUVs), not here.
     if (mb.uvFlipU && matId < mb.numMaterials && mb.uvFlipU[matId]) {
-        if (mb.uvFlipU[matId] == 2) {
-            const float vMin = fminf(uv0.y, fminf(uv1.y, uv2.y));
-            const float vMax = fmaxf(uv0.y, fmaxf(uv1.y, uv2.y));
-            uv.y = (vMin + vMax) - uv.y;
-        } else {
-            const float uMin = fminf(uv0.x, fminf(uv1.x, uv2.x));
-            const float uMax = fmaxf(uv0.x, fmaxf(uv1.x, uv2.x));
-            uv.x = (uMin + uMax) - uv.x;
-        }
+        const float uMin = fminf(uv0.x, fminf(uv1.x, uv2.x));
+        const float uMax = fmaxf(uv0.x, fmaxf(uv1.x, uv2.x));
+        uv.x = (uMin + uMax) - uv.x;
     }
 
     // Sample textures. P0 mipmap chain: when RENDER_MIPMAP=1, the analytic
@@ -1145,6 +1203,11 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
     info.baseColor = texColor * bcf;
     if (dot(info.baseColor, info.baseColor) < 1e-8f)
         info.baseColor = bcf;
+    // P0 foliage albedo transform: the leaf colour is in the texture, the
+    // factor is white — this runs per pixel (also for the denoiser guide).
+    const bool isFoliage = mb.foliage && matId >= 0 && matId < mb.numMaterials &&
+                           mb.foliage[matId];
+    if (isFoliage && d_foliageOn) info.baseColor = gpu_tuneFoliageAlbedo(info.baseColor);
     // Denoiser-guide albedo at full detail: when the shading fetch was
     // mip-filtered (grazing / distant surfaces), re-sample level 0. Only
     // the first hit pays this (fineGuide = depth 0) — the G-buffer guide
@@ -1155,7 +1218,8 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
         const float4 fineTex = gpu_sampleTexture(mb.baseColorTexIds[matId],
                                                  uv.x, uv.y, mb);
         const float3 fineLin = gpu_toLinear(make_float3(fineTex.x, fineTex.y, fineTex.z));
-        const float3 fineAlb = fineLin * bcf;
+        float3 fineAlb = fineLin * bcf;
+        if (isFoliage && d_foliageOn) fineAlb = gpu_tuneFoliageAlbedo(fineAlb);
         if (dot(fineAlb, fineAlb) > 1e-8f) info.baseColorFine = fineAlb;
     }
     // Emissive texture sampling (GPU path): if an emissive texture exists, use it
@@ -1281,9 +1345,26 @@ __device__ float3 gpu_transparentShadow(float3 org, float3 dir, float maxDist,
         // RENDER_LEAF_SHADOW_TINT < 1 attenuates each pass: real canopies
         // leak less light through their gaps (sub-texel leaf coverage), so
         // the terrace dapple matches the official's dimmer sun patches.
-        if (model.materials.alphaCutout && hs.materialID >= 0 &&
-            hs.materialID < model.materials.numMaterials &&
-            model.materials.alphaCutout[hs.materialID] && hs.opacity < 0.5f) {
+        const int hid = hs.materialID;
+        const bool cutout = model.materials.alphaCutout && hid >= 0 &&
+            hid < model.materials.numMaterials && model.materials.alphaCutout[hid];
+        const bool leaf = cutout && model.materials.foliage &&
+            model.materials.foliage[hid];
+        if (leaf && d_leafCoverage) {
+            // P1 coverage-aware thin sheet: the alpha here is the FILTERED
+            // leaf coverage, so a card passes (1-alpha) plus alpha times the
+            // leaf transmission. Mip-averaged canopies then self-shadow
+            // smoothly instead of the binary test opening every averaged
+            // texel and letting full sun reach the basket interior.
+            const float a = fminf(fmaxf(hs.opacity, 0.0f), 1.0f);
+            T = T * ((1.0f - a) + a * d_leafTransmission);
+            org = org + dir * (h.t + EPS_ZERO * 4.0f);
+            remaining -= h.t + EPS_ZERO * 4.0f;
+            if (remaining <= 0.0f) return T;
+            if (T.x < 0.05f && T.y < 0.05f && T.z < 0.05f) { blocked = true; return T; }
+            continue;
+        }
+        if (cutout && hs.opacity < 0.5f) {
             T = T * d_leafShadowTint;
             org = org + dir * (h.t + EPS_ZERO * 4.0f);
             remaining -= h.t + EPS_ZERO * 4.0f;

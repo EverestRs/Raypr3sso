@@ -94,6 +94,7 @@ GPUScene::GeometryData GPUScene::packGeometry(const Model& model) {
 	gpuMaterials.emissionGamma = materials.emissionGamma.data();
 	gpuMaterials.alphaCutout = materials.alphaCutout.data();
 	gpuMaterials.uvFlipU = materials.uvFlipU.data();
+	gpuMaterials.foliage = materials.foliage.data();
 	gpuMaterials.shadowOpaque = materials.shadowOpaque.data();
 	gpuMaterials.numMaterials = int(model.materials().size());
 	gpuMaterials.texObjects = textureUpload.objects;
@@ -210,6 +211,7 @@ GPUScene::MaterialData GPUScene::createMaterialData(const Model& model,
 	result.alphaCutout.assign(count, 0);
 	result.uvFlipU.assign(count, 0);
 	result.shadowOpaque.assign(count, 0);
+	result.foliage.assign(count, 0);
 	result.emissionAxis.assign(count, float3(0.0f));
 	result.emissionLobeK.assign(count, 0.0f);
 	result.emissionLobeU.assign(count, 0.0f);
@@ -257,6 +259,33 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 	float fixtureGain = 1.0f;
 	if (const char* value = std::getenv("RENDER_FIXTURE_GAIN"))
 		fixtureGain = std::strtof(value, nullptr);
+	// RENDER_GLASS_OPACITY: force the opacity of every *glass* material
+	// (name match). The standalone BistroExterior has no interior behind its
+	// windows, so the dielectric glass transmits the HDRI sky and the panes
+	// read bright blue (Q1 blue diagnosis 2026-11-25). >= 0.99 makes the
+	// panes opaque + reflective (isDielectric requires opacity < 0.99), which
+	// matches the official plate's dark windows. < 0 = leave untouched.
+	float glassOpacity = -1.0f;
+	if (const char* value = std::getenv("RENDER_GLASS_OPACITY"))
+		glassOpacity = glm::clamp(std::strtof(value, nullptr), 0.0f, 1.0f);
+	int glassMatched = 0;
+	// RENDER_LAMP_TINT="r g b" / RENDER_LAMP_GAIN=g: street-light / lantern
+	// materials (name match). The Bistro's red lanterns read as deep red in
+	// our daylight render (R/G 3.36 vs the official plate's 2.47; the plate's
+	// glass keeps B≈G), and their R channel clips (13% of core pixels >0.98).
+	// Two thirds of the red comes from sunlit red GLASS albedo, one third from
+	// emission (measured with emission off 2026-11-26), so the tint applies to
+	// BOTH; the gain dims emission so R stops clipping and the hue stays warm
+	// orange instead of pushing red.
+	float3 lampTint(1.0f);
+	if (const char* value = std::getenv("RENDER_LAMP_TINT"))
+		std::sscanf(value, "%f %f %f", &lampTint.x, &lampTint.y, &lampTint.z);
+	float lampGain = 1.0f;
+	if (const char* value = std::getenv("RENDER_LAMP_GAIN"))
+		lampGain = fmaxf(0.0f, std::strtof(value, nullptr));
+	// RENDER_FOLIAGE_ALBEDO/SAT/TINT are applied per pixel in the kernel
+	// (see GPUMaterialBuffer::foliage) — they are not factor-side knobs.
+	int lampMatched = 0, foliageMatched = 0;
 
 	for (size_t i = 0; i < modelMaterials.size(); ++i) {
 		const std::string& name = modelMaterials[i].name;
@@ -268,6 +297,46 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 
 		materials.packedSpecFlags[i] = modelMaterials[i].packedSpecularMap
 			? (gloss ? 2 : 1) : 0;
+
+		// Street-light / lantern tint & gain (RENDER_LAMP_TINT/GAIN): tint the
+		// red glass albedo AND the emission, dim the emission.
+		// Emissive-only: the streetlight POST metal shares the name prefix and
+		// must not be tinted (a (1,1.3,2.5) tint turned it blue-violet in the
+		// 2026-11-26 A/B). The glass/emissive materials are the ones with a
+		// non-zero emission factor.
+		const bool lampName =
+			normalized.find("emissivestreetlight") != std::string::npos ||
+			normalized.find("streetlight") != std::string::npos ||
+			normalized.find("lantern") != std::string::npos ||
+			normalized.find("spotlightemissive") != std::string::npos ||
+			normalized.find("lightbulb") != std::string::npos;
+		const bool lamp = lampName &&
+			glm::length(modelMaterials[i].emissionFactor) > 0.0f;
+		if (lamp && (lampGain != 1.0f || lampTint != float3(1.0f))) {
+			materials.baseColorFactors[i] *= lampTint;
+			materials.emissionFactors[i] =
+				materials.emissionFactors[i] * lampTint * lampGain;
+			++lampMatched;
+		}
+		// Foliage flag (P0/P1): the leaf colour lives in the baseColor
+		// texture and the material factor is white, so scaling/desaturating
+		// the FACTOR was a no-op on the visible leaf colour (12 materials
+		// matched, the baskets stayed neon green). The RENDER_FOLIAGE_*
+		// transform now runs per pixel in gpu_getHitInfo; the shadow path
+		// uses the flag to enable coverage-aware transmission
+		// (RENDER_LEAF_TRANSMISSION). Name list deliberately excludes
+		// "plant" (Plantpots are ceramic).
+		const bool foliage =
+			normalized.find("foliage") != std::string::npos ||
+			normalized.find("leaves") != std::string::npos ||
+			normalized.find("flowers") != std::string::npos ||
+			normalized.find("hedge") != std::string::npos ||
+			normalized.find("bush") != std::string::npos ||
+			normalized.find("grass") != std::string::npos;
+		if (foliage) {
+			materials.foliage[i] = 1;
+			++foliageMatched;
+		}
 		if (facadeAlbedo < 1.0f &&
 			(lower.find("plaster") != std::string::npos ||
 			 lower.find("concrete") != std::string::npos ||
@@ -290,6 +359,18 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 			materials.emissionFactors[i] *= ceilingEmission * fixtureGain;
 		}
 
+		if (glassOpacity >= 0.0f && normalized.find("glass") != std::string::npos) {
+			materials.opacities[i] = glassOpacity;
+			// The texture alpha still modulates the effective opacity
+			// (info.opacity = factor * baseColor.a), so the factor alone
+			// cannot escape the dielectric path — measured: panes unchanged
+			// (0.385/0.408/0.444). Eta=1 makes |eta-1| = 0, which fails
+			// isDielectric's > 0.01 test, so the pane turns opaque +
+			// reflective regardless of the alpha mask.
+			if (glassOpacity >= 0.99f) materials.iors[i] = 1.0f;
+			++glassMatched;
+		}
+
 		const char* flipList = std::getenv("RENDER_UVFLIP_U");
 		if (flipList) {
 			std::string list(flipList);
@@ -308,8 +389,6 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 				begin = end + 1;
 			}
 		}
-		if (normalized.find("menusign") != std::string::npos)
-			materials.uvFlipU[i] = 2;
 		if (normalized.find("foliage") != std::string::npos ||
 			normalized.find("flower") != std::string::npos ||
 			normalized.find("hedge") != std::string::npos ||
@@ -319,6 +398,15 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 			normalized.find("grass") != std::string::npos)
 			materials.alphaCutout[i] = 1;
 	}
+	if (glassOpacity >= 0.0f)
+		fprintf(stderr, "  glass opacity override: %d materials -> %.3f\n",
+				glassMatched, glassOpacity);
+	if (lampMatched > 0)
+		fprintf(stderr, "  lamp tint/gain: %d materials <- (%.2f,%.2f,%.2f) x %.2f\n",
+				lampMatched, lampTint.x, lampTint.y, lampTint.z, lampGain);
+	if (foliageMatched > 0)
+		fprintf(stderr, "  foliage flagged: %d materials (per-pixel albedo in kernel)\n",
+				foliageMatched);
 }
 
 std::vector<int> GPUScene::classifyOpaqueMaterials(const MaterialData& materials,

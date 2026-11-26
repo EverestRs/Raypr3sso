@@ -122,6 +122,9 @@ void ImageTexture::decompressDXT1(const uint8_t* block, uint8_t* out,
 // ---- DXT3/BC2 decompress (explicit 4-bit alpha, 16 bytes per 4x4 block) ----
 void ImageTexture::decompressDXT3(const uint8_t* block, uint8_t* out,
                                    int w, int h, int rowPitch) {
+    // Color first: DXT1 writes all four channels, so the explicit alpha table
+    // must be applied afterwards or DXT1's 1-bit alpha overwrites it.
+    decompressDXT1(block + 8, out, w, h, rowPitch);
     // Alpha: 4 bits per pixel, first 8 bytes
     for (int y = 0; y < 4 && y < h; ++y) {
         for (int x = 0; x < 4 && x < w; ++x) {
@@ -129,13 +132,14 @@ void ImageTexture::decompressDXT3(const uint8_t* block, uint8_t* out,
             out[y * rowPitch + x * 4 + 3] = a * 17;  // 4-bit → 8-bit
         }
     }
-    // Color: same as DXT1 (bytes 8-15)
-    decompressDXT1(block + 8, out, w, h, rowPitch);
 }
 
 // ---- DXT5/BC3 decompress (interpolated 3-bit alpha, 16 bytes per 4x4 block) ----
 void ImageTexture::decompressDXT5(const uint8_t* block, uint8_t* out,
                                    int w, int h, int rowPitch) {
+    // Color first: DXT1 writes all four channels, so the interpolated alpha
+    // table must be applied afterwards or DXT1's 1-bit alpha overwrites it.
+    decompressDXT1(block + 8, out, w, h, rowPitch);
     uint8_t a0 = block[0], a1 = block[1];
 
     // Build 8-entry alpha lookup table
@@ -165,8 +169,6 @@ void ImageTexture::decompressDXT5(const uint8_t* block, uint8_t* out,
             out[y * rowPitch + x * 4 + 3] = alpha[idx & 7];
         }
     }
-    // Color: same as DXT1 (bytes 8-15)
-    decompressDXT1(block + 8, out, w, h, rowPitch);
 }
 
 // ---- BC4 decompress (single channel, 8 bytes per 4x4 block) ----
@@ -383,7 +385,9 @@ bool ImageTexture::loadDDS(const std::string& filename) {
                             decompressBC5(compressed.data() + blockIdx,
                                           blockDst, blockW, blockH, rowPitch);
                         } else {
-                            switch (fourCC) {
+                            // Dispatch on the normalized format: some writers
+                            // use D3DFMT enum values instead of FourCC codes.
+                            switch (fmt) {
                                 case FOURCC_DXT1:
                                     decompressDXT1(compressed.data() + blockIdx,
                                                    blockDst, blockW, blockH, rowPitch);
