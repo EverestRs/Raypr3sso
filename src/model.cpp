@@ -959,34 +959,6 @@ bool Model::importFbx(const std::string& model_folder,
             }
         }
 
-        // DEBUG (temporary): dump sign/banner vertex positions + UVs so the
-        // UV->screen orientation (mirroring) can be verified numerically.
-        {
-            std::string mn = mesh->mName.C_Str();
-            std::string mtl = mat ? mat->name : std::string("(none)");
-            std::string mnL = mn, mtlL = mtl;
-            std::transform(mnL.begin(), mnL.end(), mnL.begin(), [](unsigned char ch) { return std::tolower(ch); });
-            std::transform(mtlL.begin(), mtlL.end(), mtlL.begin(), [](unsigned char ch) { return std::tolower(ch); });
-            if (mnL.find("banner") != std::string::npos || mtlL.find("sign") != std::string::npos) {
-                fprintf(stderr, "  SIGNDUMP: mesh='%s' mtl='%s' verts=%u faces=%u\n",
-                        mn.c_str(), mtl.c_str(), mesh->mNumVertices, mesh->mNumFaces);
-                unsigned vlim = std::min<unsigned>(mesh->mNumVertices, 24);
-                for (unsigned vi = 0; vi < vlim; ++vi) {
-                    const aiVector3D& p = mesh->mVertices[vi];
-                    float uu = 0, vv = 0;
-                    if (mesh->HasTextureCoords(0)) { uu = mesh->mTextureCoords[0][vi].x; vv = mesh->mTextureCoords[0][vi].y; }
-                    fprintf(stderr, "    SV %u p=(%.3f,%.3f,%.3f) uv=(%.4f,%.4f)\n", vi, p.x, p.y, p.z, uu, vv);
-                }
-                unsigned flim = std::min<unsigned>(mesh->mNumFaces, 8);
-                for (unsigned fi = 0; fi < flim; ++fi) {
-                    const aiFace& fc = mesh->mFaces[fi];
-                    fprintf(stderr, "    SF %u:", fi);
-                    for (unsigned k = 0; k < fc.mNumIndices; ++k) fprintf(stderr, " %u", fc.mIndices[k]);
-                    fprintf(stderr, "\n");
-                }
-            }
-        }
-
         // Pre-count total vertices across ALL meshes for one big reservation
         // (vertex data is small but pointer stability is critical for
         // Face.data[]). Per-INSTANCE flag — see the member comment in model.h.
