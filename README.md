@@ -1,12 +1,12 @@
 # Raypr3sso — CUDA 路径追踪渲染器 + 浏览器实时查看
 
 **一句话**：从零实现的 CUDA 路径追踪渲染器（Disney BSDF / MIS / BVH / 波前管线 / 自研降噪与调色），
-对标 NVIDIA 官方 Bistro 渲染图逐区域校准（2026-11 修复 FBX UV 镜像后，曝光/调色正在重新标定），
+对标 NVIDIA 官方 Bistro 渲染图逐区域校准（2026-11 修复 FBX UV 镜像后，已完成曝光/曲线重标定与 foliage P0–P3），
 并通过内置的远程渲染服务在浏览器里
 **实时渐进查看**——首帧 ~0.8s，拖动环视、滚轮进出建筑，停手后 960×540@128spp 自动精修。
 
 <p>
-<img src="gallery/uvfix_daylight.jpg" width="49%" alt="UV 修复后的白天外景验证帧"/>
+<img src="gallery/delivery_20261127.jpg" width="49%" alt="白天外景交付帧 1920×1061（2010spp，2026-11-27）"/>
 <img src="gallery/refine.gif" width="49%" alt="浏览器渐进精修演示"/>
 </p>
 
@@ -26,7 +26,7 @@
 | 浏览器实时查看（拖动档 320×180@8spp） | 首帧 ~0.8s，JPEG 预览 ~130KB |
 | 渐进精修（960×540 @128spp，自适应采样 + OIDN 终帧） | ~8s 完整收敛，spp 进度条实时可见 |
 | FBX UV 修复（V 轴翻转） | 招牌/菜单文字方向正确（`gallery/uvfix_evidence.jpg`） |
-| 官方白天外景对齐（逐区域校准，README §13.13） | 旧 UV 基线已归档（mean 0.98× / 街面 0.98×），LUT 已移除，重新标定中 |
+| 官方白天外景对齐（逐区域校准，README §13.15） | 2026-11-27 交付帧（原生 1920）：吊篮 sat 0.351 vs 官方 0.376、glow 0.146 vs 0.120；median 0.382 vs 0.348、R/B 1.186 vs 0.978（暖偏为已知残差） |
 | 内景对齐（红墙/地板/中位亮度） | 旧 UV 基线：红墙 0.395 vs 官方 0.394，地板 -6%（rig 保留，UV 修复后待复核） |
 | 合并内外景浏览（双 FBX 同一 BVH，窗内外互通） | 3.9M 面 / 618 纹理，加载 ~1 分钟 |
 | 纹理 BC 压缩驻显存（内核软件解码） | 纹理显存 -80%（1.6GB），逐字节无损 |
@@ -40,11 +40,11 @@
 
 | | |
 |---|---|
-| <img src="gallery/uvfix_daylight.jpg" width="400"/> | <img src="gallery/uvfix_evidence.jpg" width="400"/> |
-| UV 修复后的白天外景验证帧（旧 rig、无 LUT；早于 2026-11-25 曝光/曲线重标定） | 同机位 UV 修复前/后（MENU 牌） |
+| <img src="gallery/delivery_20261127.jpg" width="400"/> | <img src="gallery/uvfix_evidence.jpg" width="400"/> |
+| 白天外景交付帧（1920×1061，有效 2010spp + OIDN，2026-11-27；foliage P0–P3 + 重标定 tone） | 同机位 UV 修复前/后（MENU 牌） |
 
 交互 GIF（渐进收敛）：`gallery/refine.gif`（上图右）。
-旧交付图（镜像贴图时代）归档在 `gallery/archive_pre_uvfix/`，不再代表当前效果。
+旧交付图（镜像贴图时代，以及 UV 修复初期的 480 验证帧 `uvfix_daylight.jpg`）归档在 `gallery/archive_pre_uvfix/`，不再代表当前效果。
 
 ## 深入阅读
 
@@ -1203,7 +1203,7 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 
 **P2（同轮）：薄片透射瓣**。`gpu_evalBSDF`/`gpu_pdfBSDF`/`gpu_sampleBSDF` 增加第四个混合瓣（权重 0.35，采样半球的 -N 方向）：背光方向只返回 `baseColor × RENDER_LEAF_TRANSMISSION / π × |N·L|`，透射色与 P1 的阴影透过率共用同一旋钮，能量一致（反射 + 透射 < 1）。太阳/灯光 NEE 允许 foliage 的背面方向并用 `|N·L|`，天空反向由 BSDF 采样 + escape MIS 覆盖；`pdfBSDF` 对 `V≈-L` 的退化半向量做了保护。480p 吊篮：饱和度 0.293→0.314、glow 0.183→0.167，差分 2.3% 像素（质心在吊篮），无新增 firefly；全局 median -0.008（自适应采样/降噪的噪声级），基线护栏 PASS。基线已更新到 P2。
 
-**1920 交付帧验收（2026-11-27，`output_gpu/delivery_p2/delivery_1920.png`，1920×1061，有效 2010spp，3.85h）**：无 NaN、无新增 firefly（luma>0.99 占 0.60%，其中 R 通道 4.33%——暖阳砖石的高光裁剪）。原生 1:1 吊篮：sat 0.351（官方 0.376）、glow 0.146（官方 0.120）——**P2 在交付分辨率下才真正体现**（480 预览的 sat 0.314 低估了它）。原生全局：median 0.3817 vs 官方 0.3483（+0.033）、p25 +0.036、p75 -0.022、R/B 1.186 vs 0.978；分区 facadeGreen +0.096 / topStrip +0.060 / awning +0.004 / cobble -0.017 / vespa -0.065。
+**1920 交付帧验收（2026-11-27，`output_gpu/delivery_p2/delivery_1920.png`，已入库为 `gallery/delivery_20261127.jpg`，1920×1061，有效 2010spp，3.85h）**：无 NaN、无新增 firefly（luma>0.99 占 0.60%，其中 R 通道 4.33%——暖阳砖石的高光裁剪）。原生 1:1 吊篮：sat 0.351（官方 0.376）、glow 0.146（官方 0.120）——**P2 在交付分辨率下才真正体现**（480 预览的 sat 0.314 低估了它）。原生全局：median 0.3817 vs 官方 0.3483（+0.033）、p25 +0.036、p75 -0.022、R/B 1.186 vs 0.978；分区 facadeGreen +0.096 / topStrip +0.060 / awning +0.004 / cobble -0.017 / vespa -0.065。
 
 **预览与交付的色调差异根因**：AO 半径是像素单位（`RENDER_AO_RADIUS=12`）。480p 下 12px 覆盖约 2.5% 画面宽度，1920p 下只剩 0.6%，屏幕空间 AO 大幅减弱 → 1920 帧的阴影/中间调比 480 标定亮 ~0.03。因此 480 基线不能用于 1920 帧。已新增 `scripts/daylight_baseline_1920.json`，`check_daylight_baseline.py` 按图像宽度自动选择 480 预览 / 1920 交付基线。后续若做分辨率无关 AO（世界尺度或按高度缩放半径），属于有意的色调变更，需同步更新 1920 基线。
 
