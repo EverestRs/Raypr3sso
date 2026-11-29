@@ -51,6 +51,7 @@ struct WFPixelAccum {
     float3 acc_base, acc_nrm, acc_pos, acc_geomNrm;
     float4 acc_mat;      // roughness, metallic, specular, opacity
     float  acc_sun;      // P1: first-hit direct-sun luminance (grade matte)
+    int    matID;        // first-sample materialID (megakernel acc_matID mirror)
     int    n;            // samples accumulated so far
     int    converged;    // adaptive: 1 = dropped out of the queue
 };
@@ -211,7 +212,8 @@ __global__ void wfAccumKernel(
     int                  adaptiveMin,
     int                  adaptiveCheck,
     float                adaptiveThresh,
-    unsigned int*        progressCounter)
+    unsigned int*        progressCounter,
+    GPUModelData         model)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pixelCount) return;
@@ -220,12 +222,25 @@ __global__ void wfAccumKernel(
 
     const PerPixelData& split = sampleSplit[i];
     WFPixelAccum& a = accum[i];
+    // P (2026-11-28): per-material first-hit indirect scale — megakernel
+    // mirror (render_gpu.cu): applied to the RAW split values BEFORE the
+    // clampF below, so the accumulated sum and the sum of squares (variance)
+    // both see the scaled Id/Is, exactly like the sequential path. Without
+    // this the MENU chalkboard fix silently disappears on the wavefront.
+    float3 idRaw = split.radiance_Id, isRaw = split.radiance_Is;
+    if (model.materials.indirectScales && split.materialID >= 0 &&
+        split.materialID < model.materials.numMaterials) {
+        const float isc = model.materials.indirectScales[split.materialID];
+        if (isc != 1.0f) { idRaw *= isc; isRaw *= isc; }
+    }
+    // First-sample materialID (megakernel: `if (s == 0) acc_matID = ...`).
+    if (sampleIdx == 0) a.matID = split.materialID;
     // NaN/Inf guard on accumulators (same clampF as the megakernel)
     auto clampF = [](float x) { return (isnan(x)||isinf(x)||x<-1e10f||x>1e10f) ? 0.0f : x; };
     float3 rDd = make_float3(clampF(split.radiance_Dd.x), clampF(split.radiance_Dd.y), clampF(split.radiance_Dd.z));
     float3 rDs = make_float3(clampF(split.radiance_Ds.x), clampF(split.radiance_Ds.y), clampF(split.radiance_Ds.z));
-    float3 rId = make_float3(clampF(split.radiance_Id.x), clampF(split.radiance_Id.y), clampF(split.radiance_Id.z));
-    float3 rIs = make_float3(clampF(split.radiance_Is.x), clampF(split.radiance_Is.y), clampF(split.radiance_Is.z));
+    float3 rId = make_float3(clampF(idRaw.x), clampF(idRaw.y), clampF(idRaw.z));
+    float3 rIs = make_float3(clampF(isRaw.x), clampF(isRaw.y), clampF(isRaw.z));
     float3 rEm = make_float3(clampF(split.emission.x), clampF(split.emission.y), clampF(split.emission.z));
     a.acc_Dd += rDd;
     a.acc_Ds += rDs;
@@ -283,7 +298,8 @@ __global__ void wfFinalizeKernel(
     float4*              outputGeomNormal,
     float4*              outputMaterial,
     unsigned long long*  adaptiveStats,
-    float*               outputSunMask)
+    float*               outputSunMask,
+    int*                 outputMaterialID)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= pixelCount) return;
@@ -334,6 +350,7 @@ __global__ void wfFinalizeKernel(
         float sm = a.acc_sun * invSpp;
         outputSunMask[idx] = (isnan(sm) || isinf(sm) || sm < 0.0f) ? 0.0f : sm;
     }
+    if (outputMaterialID) outputMaterialID[idx] = a.matID;
 
     if (outputVarDd) {
         float3 mean_Dd = acc_Dd * invSpp;
@@ -389,6 +406,7 @@ struct WavefrontBuffers {
     float* varId = nullptr;
     float* varIs = nullptr;
     float* sunMask = nullptr;
+    int* materialID = nullptr;   // first-sample materialID (megakernel parity)
     void* cubTemp = nullptr;
     size_t cubTempBytes = 0;
     int capacity = 0;
@@ -433,6 +451,7 @@ struct WavefrontBuffers {
         cudaMalloc(&geomNrm, sizeof(float4) * pixelCount);
         cudaMalloc(&mat, sizeof(float4) * pixelCount);
         cudaMalloc(&sunMask, sizeof(float) * pixelCount);
+        cudaMalloc(&materialID, sizeof(int) * pixelCount);
 
         size_t selectBytes = 0, sortBytes = 0;
         cub::DeviceSelect::Flagged(nullptr, selectBytes, liveIdx[0], flags,
@@ -588,6 +607,7 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
     float*& gpuVarDd = buffers.varDd; float*& gpuVarDs = buffers.varDs;
     float*& gpuVarId = buffers.varId; float*& gpuVarIs = buffers.varIs;
     float*& gpuSunMask = buffers.sunMask;
+    int*& gpuMaterialID = buffers.materialID;
     void*& d_cubTemp = buffers.cubTemp;
     size_t& cubTempBytes = buffers.cubTempBytes;
 
@@ -679,7 +699,7 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
                                              pixelCount,
                                              adaptive ? args.adaptiveMin : 0,
                                              args.adaptiveCheck, args.adaptiveThresh,
-                                             gpuProgress);
+                                             gpuProgress, model);
         ++completed;
         // progress bar (non-blocking poll) — RENDER_VERBOSE only: the poll
         // costs a D2H copy + a stream sync every 8th sample.
@@ -697,7 +717,7 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
                                             gpuColor, gpuDD, gpuDS, gpuID, gpuIS, gpuEm,
                                             gpuVarDd, gpuVarDs, gpuVarId, gpuVarIs,
                                             gpuBase, gpuNrm, gpuPos, gpuGeomNrm, gpuMat,
-                                            d_adaptStats, gpuSunMask);
+                                            d_adaptStats, gpuSunMask, gpuMaterialID);
     cudaStreamSynchronize(0);
     if (verbose) bar.update(barTotal);
 
@@ -748,6 +768,8 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
     cudaMemcpy(varDsBuf.data(), gpuVarDs, pixelCount * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(varIdBuf.data(), gpuVarId, pixelCount * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(varIsBuf.data(), gpuVarIs, pixelCount * sizeof(float), cudaMemcpyDeviceToHost);
+    std::vector<int> matIdBuf(pixelCount);
+    cudaMemcpy(matIdBuf.data(), gpuMaterialID, pixelCount * sizeof(int), cudaMemcpyDeviceToHost);
 
     // Convert to PerPixelData. The AOVSTAT scan is O(5n) per chunk —
     // RENDER_VERBOSE only (the delivery-signature check uses the CLI path).
@@ -778,6 +800,7 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
         output[i].specular    = matBuf[i].z;
         output[i].opacity     = matBuf[i].w;
         output[i].sunMask     = sunMaskBuf[i];
+        output[i].materialID  = matIdBuf[i];
         output[i].var_Dd = varDdBuf[i];
         output[i].var_Ds = varDsBuf[i];
         output[i].var_Id = varIdBuf[i];
