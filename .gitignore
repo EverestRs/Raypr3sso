@@ -23,6 +23,7 @@ reference/
 .zcode/
 *.log
 *.tmp
+tmp_cleanup_report.md
 
 # ---- Python 字节码 ----
 __pycache__/
