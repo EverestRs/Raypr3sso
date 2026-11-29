@@ -180,7 +180,13 @@ __global__ void wfMatKeyKernel(
 }
 
 // ---- wfShadeKernel: one bounce per live path (shared shading body) ----
-__global__ void wfShadeKernel(
+// __launch_bounds__(256, 3) caps the register budget at 85: without it nvcc
+// takes the full 255/thread, which allows only one 256-thread block per SM
+// (8 warps = 12.5% occupancy) and made this stage latency-bound. Forcing three
+// blocks (24 warps) costs a few spills but measured -24.6% on the 1920x1061
+// pipeline (shade 22.3s -> 15.7s per 16 samples). Spilling moves values to
+// local memory verbatim, so the arithmetic — and the image — is unchanged.
+__global__ void __launch_bounds__(256, 3) wfShadeKernel(
     const int*           liveIdx,
     int                  count,
     GPUPathState*        states,
