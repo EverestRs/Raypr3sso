@@ -1238,6 +1238,8 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 
 **结论**：交付默认改为 `RENDER_WAVEFRONT=1`（1080p+）；两管线的字节级等价性由 `output_gpu/_tmp/parity_check.py` 守护，任何只加在单体侧的按材质缩放 / AOV 输出，都必须同步移植到 `wfAccumKernel`/`wfFinalizeKernel`，否则波前帧会静默丢效果。注意波前默认**不打进度条**（每 8 个样本一次 D2H 同步会拖慢主循环），`RENDER_VERBOSE=1` 可恢复。
 
+**自适应阈值放宽被否决（同轮 A/B，`RENDER_ADAPTIVE_THRESH 0.02→0.04`、`MIN 48→32`，960×530/预算 2048/波前/同种子）**：avg 有效样本 2014.4 → 1991.9（**仅省 1.1%**），earlyStop 1.7% → 2.8%，按 `var_*` AOV 反算的逐像素 RSE 中位数两帧相同（全体 0.098 vs 0.096，阴影区 0.125 vs 0.124，比值 0.99~1.01），亮度漂移 <0.2%。原因是本场景在 2048spp 下的实际 RSE 中位数约 0.10（阴影区 0.125），**远高于 0.04 阈值**，所以放宽阈值只影响极少数暗像素/Sky 尾巴，撬不动主体采样预算——自适应在此场景是"预算分配保险"，不是加速器。两帧墙钟（2030s vs 2560s）不可比：同卡有他进程（12GB SegMamba）间歇占用。**维持 `0.02 / 48`**，不要再为提速重复这一轮实验。
+
 ## 许可证
 
 MIT（见 [LICENSE](LICENSE)）。第三方组件：stb（public domain/MIT）、three.js（MIT）；`reference/` 为 Raym0nade（MIT © Meng Chu & Yuchen Yang）本地副本，不随本仓库分发；Bistro 场景资产与官方渲染图版权归 [NVIDIA ORCA](https://developer.nvidia.com/orca/amazon-lumberyard-bistro)。
