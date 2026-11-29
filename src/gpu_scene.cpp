@@ -78,6 +78,8 @@ GPUScene::GeometryData GPUScene::packGeometry(const Model& model) {
 	gpuMaterials.roughnessFactors = materials.roughnessFactors.data();
 	gpuMaterials.metallicFactors = materials.metallicFactors.data();
 	gpuMaterials.specularFactors = materials.specularFactors.data();
+	gpuMaterials.specularScales = materials.specularScales.data();
+	gpuMaterials.indirectScales = materials.indirectScales.data();
 	gpuMaterials.opacities = materials.opacities.data();
 	gpuMaterials.iors = materials.iors.data();
 	gpuMaterials.emissionFactors = materials.emissionFactors.data();
@@ -200,6 +202,8 @@ GPUScene::MaterialData GPUScene::createMaterialData(const Model& model,
 	result.roughnessFactors.resize(count);
 	result.metallicFactors.resize(count);
 	result.specularFactors.resize(count);
+	result.specularScales.resize(count);
+	result.indirectScales.resize(count);
 	result.opacities.resize(count);
 	result.iors.resize(count);
 	result.baseColorTexIds.assign(count, -1);
@@ -229,6 +233,8 @@ GPUScene::MaterialData GPUScene::createMaterialData(const Model& model,
 		result.roughnessFactors[i] = material.roughnessFactor;
 		result.metallicFactors[i] = material.metallicFactor;
 		result.specularFactors[i] = material.specularFactor;
+		result.specularScales[i] = material.specularScale;
+		result.indirectScales[i] = material.indirectScale;
 		result.opacities[i] = material.opacity;
 		result.iors[i] = material.ior;
 		result.baseColorTexIds[i] = textureId(material.baseColorMap);
@@ -270,13 +276,14 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 		glassOpacity = glm::clamp(std::strtof(value, nullptr), 0.0f, 1.0f);
 	int glassMatched = 0;
 	// RENDER_LAMP_TINT="r g b" / RENDER_LAMP_GAIN=g: street-light / lantern
-	// materials (name match). The Bistro's red lanterns read as deep red in
-	// our daylight render (R/G 3.36 vs the official plate's 2.47; the plate's
-	// glass keeps B≈G), and their R channel clips (13% of core pixels >0.98).
-	// Two thirds of the red comes from sunlit red GLASS albedo, one third from
-	// emission (measured with emission off 2026-11-26), so the tint applies to
-	// BOTH; the gain dims emission so R stops clipping and the hue stays warm
-	// orange instead of pushing red.
+	// materials (name match). Hue knob on top of the emission gamma: the
+	// amber map decoded at 2.2 lands slightly MORE saturated than the
+	// official plate (linear R/G 3.5 vs the plate's ~2.0), so a mild G/B
+	// lift finishes the match. The old (1,2.3,8) tint was a band-aid for
+	// the pow5 hue crush (see the emissionGamma note below) and is
+	// meaningless now that the gamma is fixed: B could never survive pow5
+	// (0.278^5 = 0.0016; x8 = 0.013). Gain dims emission so the R channel
+	// stops clipping.
 	float3 lampTint(1.0f);
 	if (const char* value = std::getenv("RENDER_LAMP_TINT"))
 		std::sscanf(value, "%f %f %f", &lampTint.x, &lampTint.y, &lampTint.z);
@@ -344,7 +351,17 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 			 lower.find("balcony_trims") != std::string::npos))
 			materials.baseColorFactors[i] *= facadeAlbedo;
 
-		if (normalized.find("stringlight") != std::string::npos)
+		// Emission-map decode gamma. pow5 is a CONTRAST trick for grayscale
+		// bulb masks (bulb texels stay white, dark frames/stems stay dark).
+		// COLORED emission maps must use ~2.2 (true sRGB->linear): the
+		// streetlight lantern map is amber (1.0,0.57,0.28) and pow5 crushed
+		// its G/B to (0.06,0.0016) — the lanterns rendered pure red
+		// (R/G 15.8 with a neutral tint, measured 2026-11-29) while the
+		// official plate shows the map's own amber (0.788,0.546,0.278).
+		// 2.2 also matches the CPU path, which samples these maps in the
+		// linear domain everywhere (getHitInfo + emissionTexAvg NEE).
+		if (normalized.find("stringlight") != std::string::npos ||
+			normalized.find("emissivestreetlight") != std::string::npos)
 			materials.emissionGamma[i] = 2.2f;
 		const bool fixture = normalized.find("ceilinglamp") != std::string::npos ||
 							 normalized.find("ceilingfan") != std::string::npos ||

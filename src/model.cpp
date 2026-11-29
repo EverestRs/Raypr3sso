@@ -885,6 +885,94 @@ bool Model::importFbx(const std::string& model_folder,
             fprintf(stderr, "TIMER texture-load total: %.1fs (n=%d)\n", texTotal, texCnt);
     }
 
+    // ---- P2 material fix: Streetlight_Metal tint/scale (baked at load) ----
+    // P0 (2026-11-27) measured the right lamp post and the hanging-basket bowl
+    // as the same Streetlight_Metal material (G-buffer metallic 0.98, rough
+    // 0.741). Against the official plate both are ~0.65x darker and more
+    // bronze: post luma 0.434 vs 0.306, RGB ratios (0.71,0.71,0.64); basket
+    // 0.373 vs 0.223, (0.62,0.60,0.46). The albedo is already dark neutral
+    // (linear 0.071), so this is a metal F0 tint/scale, not an albedo "fix".
+    // Env-only: default 1.0/neutral keeps every other rig byte-identical.
+    {
+        float gain = 1.0f;
+        if (const char* e = std::getenv("RENDER_STREETLIGHT_METAL_GAIN"))
+            gain = std::fmaxf(0.0f, std::strtof(e, nullptr));
+        float3 tint(1.0f);
+        if (const char* e = std::getenv("RENDER_STREETLIGHT_METAL_TINT")) {
+            float r = 1.0f, g = 1.0f, b = 1.0f;
+            if (std::sscanf(e, "%f %f %f", &r, &g, &b) >= 1)
+                tint = float3(r, g, b);
+        }
+        // Whole specular lobe scale. P0/P2: the dark metal's reflection is
+        // dominated by the Fresnel grazing term (F0-independent), so tinting
+        // baseColor alone only moved the display luma 8%; this scales the
+        // whole GGX lobe instead.
+        float specScale = 1.0f;
+        if (const char* e = std::getenv("RENDER_STREETLIGHT_METAL_SPEC"))
+            specScale = std::fmaxf(0.0f, std::strtof(e, nullptr));
+        int touched = 0;
+        for (auto& mat : m_materials) {
+            if (mat.name.find("Streetlight_Metal") == std::string::npos) continue;
+            mat.baseColorFactor = mat.baseColorFactor * (gain * tint);
+            mat.specularScale = specScale;
+            ++touched;
+        }
+        if (touched)
+            std::cerr << "P2 Streetlight_Metal: gain=" << gain << " tint=("
+                      << tint.x << "," << tint.y << "," << tint.z
+                      << ") specScale=" << specScale << " on "
+                      << touched << " material(s)\n";
+    }
+
+    // ---- MENU sign glass cover: scale its specular reflection ----
+    // MenuSign_02_Glass is the small wall sign, NOT the A-frame chalkboards:
+    // the 2026-11-28 alpha probe showed the visible boards are MenuSign_01
+    // (id 48, opacity 1, 97% indirect) and lie far from this pane, so these
+    // knobs leave the boards untouched. Env-only: default 1.0 / untouched.
+    {
+        float menuGlassSpec = 1.0f;
+        if (const char* e = std::getenv("RENDER_MENU_GLASS_SPEC"))
+            menuGlassSpec = std::fmaxf(0.0f, std::strtof(e, nullptr));
+        float menuGlassOpacity = -1.0f;
+        if (const char* e = std::getenv("RENDER_MENU_GLASS_OPACITY"))
+            menuGlassOpacity = std::fmaxf(0.0f, std::strtof(e, nullptr));
+        int touched = 0;
+        for (auto& mat : m_materials) {
+            if (mat.name.find("MenuSign_02_Glass") == std::string::npos) continue;
+            mat.specularScale = menuGlassSpec;
+            if (menuGlassOpacity >= 0.0f) mat.opacity = menuGlassOpacity;
+            ++touched;
+        }
+        if (touched)
+            std::cerr << "MENU glass: specScale=" << menuGlassSpec << " on "
+                      << touched << " material(s)\n";
+    }
+
+    // ---- MENU signs: scale the received GI ----
+    // AOV (480/64): the MenuSign_01 chalkboard is 97% indirect diffuse (Id),
+    // 0.2% direct and sunmask 0, yet it renders 1.63x the official plate
+    // (0.433 vs 0.263); the whole facade GI is over-bright. The MenuSign_02
+    // glass pane is the same story after it was made opaque (98% Id, sunmask
+    // 0) at 2x the plate. Scaling albedo would also dim the white lettering,
+    // so only the indirect AOVs of these two materials are scaled.
+    // Env-only: default 1.0 leaves every other rig byte-identical.
+    {
+        float menuSignIndirect = 1.0f;
+        if (const char* e = std::getenv("RENDER_MENU_SIGN_INDIRECT_SCALE"))
+            menuSignIndirect = std::fmaxf(0.0f, std::strtof(e, nullptr));
+        int touched = 0;
+        for (auto& mat : m_materials) {
+            if (mat.name.find("MenuSign_01") == std::string::npos &&
+                mat.name.find("MenuSign_02_Glass") == std::string::npos)
+                continue;
+            mat.indirectScale = menuSignIndirect;
+            ++touched;
+        }
+        if (touched)
+            std::cerr << "MENU sign: indirectScale=" << menuSignIndirect
+                      << " on " << touched << " material(s)\n";
+    }
+
     // ---- Process meshes ----
     // Store emissive face indices per-material for later light object creation
     std::unordered_map<const Material*, std::vector<int>> emissiveFaceIds;
@@ -914,7 +1002,13 @@ bool Model::importFbx(const std::string& model_folder,
                 mnL.find("scoot") != std::string::npos || mtlL.find("scoot") != std::string::npos ||
                 mnL.find("petit") != std::string::npos || mnL.find("coin") != std::string::npos ||
                 mnL.find("foliage") != std::string::npos || mnL.find("linde") != std::string::npos ||
-                mnL.find("leaves") != std::string::npos) {
+                mnL.find("leaves") != std::string::npos ||
+                // P0/P2 material forensics: hanging basket / plant pots / lamps
+                mnL.find("basket") != std::string::npos || mnL.find("pot") != std::string::npos ||
+                mnL.find("planter") != std::string::npos || mnL.find("streetlight") != std::string::npos ||
+                mnL.find("flower") != std::string::npos ||
+                mtlL.find("plantpots") != std::string::npos || mtlL.find("streetlight") != std::string::npos ||
+                mtlL.find("bronze") != std::string::npos) {
                 static int glassDbg = 0;
                 if (glassDbg++ < 200) {
                     aiVector3D lo(1e9f), hi(-1e9f);
