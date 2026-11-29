@@ -543,6 +543,31 @@ __global__ void kMulAOOidn(float* oidn, const float* ao,
     oidn[i*3+0] *= m; oidn[i*3+1] *= m; oidn[i*3+2] *= m;
 }
 
+// P2: rough-metal indirect scale (mirror of Photo::applyMetalIndirectScale).
+__global__ void kMetalIndirectMul(RadG* aId, RadG* aIs, const GbufG* G,
+                                  int n, float scale) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(n)) return;
+    if (G[i].metallic < 0.9f || G[i].roughness < 0.6f) return;
+    aId[i].r = aId[i].r * scale;
+    aIs[i].r = aIs[i].r * scale;
+}
+
+__global__ void kMetalOidnMul(float* oidn, const GbufG* G,
+                              const RadG* aDd, const RadG* aDs,
+                              const RadG* aId, const RadG* aIs,
+                              const float4* emission, int n, float scale) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(n)) return;
+    if (G[i].metallic < 0.9f || G[i].roughness < 0.6f) return;
+    const float idl = devLum(aId[i].r) + devLum(aIs[i].r);
+    const float emL = emission ? devLum(devLum3(emission[i])) : 0.0f;
+    const float tot = idl + devLum(aDd[i].r) + devLum(aDs[i].r) + emL;
+    const float frac = (tot > 1e-6f) ? fminf(1.0f, idl / tot) : 0.0f;
+    const float m = 1.0f - (1.0f - scale) * frac;
+    oidn[i*3+0] *= m; oidn[i*3+1] *= m; oidn[i*3+2] *= m;
+}
+
 __global__ void kAlbBlur(const GbufG* G, int width, int height, float3* albBlur) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const int n = width * height;
@@ -1244,6 +1269,13 @@ bool gpuAO(GpuPostCtx& ctx) {
         aoRadius = std::strtof(e, nullptr);
     if (const char* e = std::getenv("RENDER_AO_TAPS"))
         aoTaps = std::max(4, std::atoi(e));
+    // P1 (2026-11-27): same resolution scaling as the CPU path — the env
+    // radius is on the 480x265 calibration canvas; scale by height/265 when
+    // the daylight rig opts in (default off keeps other scenes unchanged).
+    const float aoBaseRadius = aoRadius;
+    if (const char* e = std::getenv("RENDER_AO_RES_SCALE"); e && e[0] == '1')
+        aoRadius *= float(ctx.height) / 265.0f;
+    aoRadius = fmaxf(1.0f, aoRadius);
     if (!ctx.aoG.alloc(n * 4)) return false;
     kAO<<<ceilDiv(n, TPB), TPB>>>(ctx.G, ctx.width, ctx.height, aoRadius,
                                   aoStrength, aoTaps, (float*)ctx.aoG.p);
@@ -1253,8 +1285,26 @@ bool gpuAO(GpuPostCtx& ctx) {
         kMulAOOidn<<<ceilDiv(n, TPB), TPB>>>(
             (float*)ctx.oidnG.p, (const float*)ctx.aoG.p, ctx.A[0], ctx.A[1],
             ctx.A[2], ctx.A[3], ctx.EM, (int)n);
-    fprintf(stderr, "AO: position-based (radius=%.0fpx strength=%.2f taps=%d)\n",
-            aoRadius, aoStrength, aoTaps);
+    fprintf(stderr, "AO: position-based (radius=%.1fpx [base %.1f @265p] strength=%.2f taps=%d)\n",
+            aoRadius, aoBaseRadius, aoStrength, aoTaps);
+    fflush(stderr);
+    return true;
+}
+
+// ---- P2 rough-metal indirect scale (CPU/GPU parity with Photo) ----
+bool gpuMetalIndirect(GpuPostCtx& ctx) {
+    const char* e = std::getenv("RENDER_METAL_INDIRECT_SCALE");
+    if (!e) return true;
+    const float scale = fmaxf(0.0f, std::strtof(e, nullptr));
+    if (scale >= 0.999f) return true;
+    const int n = int(ctx.n);
+    kMetalIndirectMul<<<ceilDiv(n, TPB), TPB>>>(
+        (RadG*)ctx.aId.p, (RadG*)ctx.aIs.p, ctx.G, n, scale);
+    if (ctx.oidnG.p)
+        kMetalOidnMul<<<ceilDiv(n, TPB), TPB>>>(
+            (float*)ctx.oidnG.p, ctx.G, ctx.A[0], ctx.A[1], ctx.A[2],
+            ctx.A[3], ctx.EM, n, scale);
+    fprintf(stderr, "METAL INDIRECT: scale=%.2f\n", scale);
     fflush(stderr);
     return true;
 }
@@ -1367,6 +1417,7 @@ bool gpuPostDenoise(Photo& photo, GpuPostCtx& ctx, int denoiseQuality) {
     ctx.denoised = true;   // nlMeans or OIDN — recomposite has a source either way
 
     if (!gpuAO(ctx)) return false;
+    if (!gpuMetalIndirect(ctx)) return false;
     if (!gpuDetailInject(ctx)) return false;
     if (!gpuEnergyGain(ctx, nlMeans, kSpp)) return false;
     return true;

@@ -172,6 +172,7 @@ bool Photo::denoiseRadiance(int sppEff, int denoiseQuality) {
 
     nlMeansFilter(n, lumScale, ffGate, nlMeans, nlPasses, denoiseQuality);
     applyPositionAO(n);
+    applyMetalIndirectScale(n);
     albedoDetailTransfer(n);
     applyEnergyGain(n, rawLumSum, lumScale, kSpp, nlMeans, sppEff);
     return true;
@@ -421,6 +422,16 @@ void Photo::applyPositionAO(size_t n) {
         if (const char* e = std::getenv("RENDER_AO_STRENGTH")) aoStrength = std::strtof(e, nullptr);
         if (const char* e = std::getenv("RENDER_AO_RADIUS"))   aoRadius   = std::strtof(e, nullptr);
         if (const char* e = std::getenv("RENDER_AO_TAPS"))     aoTaps     = std::max(4, std::atoi(e));
+        // 2026-11-27 P1: resolution-independent AO. RENDER_AO_RADIUS is the
+        // radius on the 480x265 calibration canvas; scale it by height/265 so
+        // 960/1920 reproduce the calibrated world footprint (README 13.15:
+        // a fixed 12 px covered 4x more world area at 480 than at 1920 and
+        // made the 1920 delivery ~0.033 luma brighter). Default OFF so other
+        // scenes keep their calibrated look; the daylight rig sets =1.
+        const float aoBaseRadius = aoRadius;
+        if (const char* e = std::getenv("RENDER_AO_RES_SCALE"); e && e[0] == '1')
+            aoRadius *= float(height) / 265.0f;
+        aoRadius = std::max(1.0f, aoRadius);
         std::vector<float> ao(n, 1.0f);
         for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x) {
@@ -475,10 +486,45 @@ void Photo::applyPositionAO(size_t n) {
                 oidnColor[i*3+2] *= m;
             }
         }
-        fprintf(stderr, "AO: position-based (radius=%.0fpx strength=%.2f taps=%d)\n",
-                aoRadius, aoStrength, aoTaps);
+        fprintf(stderr, "AO: position-based (radius=%.1fpx [base %.1f @265p] strength=%.2f taps=%d)\n",
+                aoRadius, aoBaseRadius, aoStrength, aoTaps);
         fflush(stderr);
     }
+}
+
+void Photo::applyMetalIndirectScale(size_t n) {
+    // P2 (2026-11-27): the Streetlight_Metal lamp post and hanging-basket bowl
+    // are ~0.7x too bright vs the official plate. P0 showed their brightness
+    // is 87% indirect (Id 0.111 vs Dd 0.032) and the Fresnel grazing term
+    // dominates, so a baseColor tint or a BSDF-lobe scale barely moved it.
+    // This scales the indirect AOVs directly on rough metals. Metallic/roughness
+    // come from the G-buffer, so it works on both CPU and GPU post paths.
+    const char* e = std::getenv("RENDER_METAL_INDIRECT_SCALE");
+    if (!e || !Gbuffer) return;
+    const float scale = std::max(0.0f, std::strtof(e, nullptr));
+    if (scale >= 0.999f) return;
+    int touched = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const HitInfo& g = Gbuffer[i];
+        if (g.metallic < 0.9f || g.roughness < 0.6f) continue;
+        const float idl = luminance(radiance_Id[i].radiance) +
+                          luminance(radiance_Is[i].radiance);
+        const float tot = idl + luminance(radiance_Dd[i].radiance) +
+                          luminance(radiance_Ds[i].radiance) +
+                          (channels.emission ? luminance(float3(channels.emission[i])) : 0.0f);
+        const float frac = (tot > 1e-6f) ? std::min(1.0f, idl / tot) : 0.0f;
+        radiance_Id[i].radiance *= scale;
+        radiance_Is[i].radiance *= scale;
+        if (oidnColor.size() == n * 3) {
+            const float m = 1.0f - (1.0f - scale) * frac;
+            oidnColor[i*3+0] *= m;
+            oidnColor[i*3+1] *= m;
+            oidnColor[i*3+2] *= m;
+        }
+        ++touched;
+    }
+    fprintf(stderr, "METAL INDIRECT: scale=%.2f on %d px\n", scale, touched);
+    fflush(stderr);
 }
 
 void Photo::albedoDetailTransfer(size_t n) {

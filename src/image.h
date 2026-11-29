@@ -149,6 +149,7 @@ private:
     void nlMeansFilter(size_t n, float lumScale, float ffGate, bool nlMeans,
                        int nlPasses, int denoiseQuality);
     void applyPositionAO(size_t n);             // P4a contact shadows
+    void applyMetalIndirectScale(size_t n);     // P2 rough-metal indirect scale
     void albedoDetailTransfer(size_t n);        // multi-scale detail pyramid
     void applyEnergyGain(size_t n, double rawLumSum, float lumScale,
                          float kSpp, bool nlMeans, int sppEff);
