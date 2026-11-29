@@ -74,9 +74,12 @@ float3 interpolateNormal(const VertexData* const* data, float u, float v) {
 
 HitInfo getHitInfo(const Model& model, const Ray& ray, const HitRecord& hit,
                    const RayDifferential* rayDiff = nullptr) {
-    (void)model;
     const Face& face = *hit.face;
     const Material& mat = *face.material;
+    const auto& mats = model.materials();
+    const Material* mbase = mats.data();
+    const int matID = (mbase && &mat >= mbase && &mat < mbase + mats.size())
+                    ? int(&mat - mbase) : 0;
 
     const float3 pos = ray.origin + ray.direction * hit.t;
     const float2 uv  = interpolateUV(face.data, hit.u, hit.v);
@@ -139,6 +142,7 @@ HitInfo getHitInfo(const Model& model, const Ray& ray, const HitRecord& hit,
         info.emission = em;
     }
     info.specular      = mat.specularFactor;
+    info.specularScale = mat.specularScale;
     info.roughness     = mat.getRoughness(uv.x, uv.y, mipLevel);
     info.metallic      = mat.getMetallic(uv.x, uv.y, mipLevel);
     info.opacity       = mat.opacity;
@@ -148,7 +152,7 @@ HitInfo getHitInfo(const Model& model, const Ray& ray, const HitRecord& hit,
     info.sheenTint     = mat.sheenTintFactor;
     info.clearcoat     = mat.clearcoatFactor;
     info.clearcoatGloss = mat.clearcoatGlossFactor;
-    info.materialID    = 0;
+    info.materialID    = matID;
     info.entering      = entering;
     return info;
 }
@@ -588,6 +592,7 @@ void renderPixel(const Model& model, const RenderArgs& args,
     float  vDd = 0, vDs = 0, vId = 0, vIs = 0;
     float3 baseColor{0}, normal{0};
     bool   hasBC = false;
+    int    primaryMatID = 0;
 
     for (int s = 0; s < args.spp; ++s) {
         uint32_t sampleSeed = hashSeed(x, y, s, seed);
@@ -635,7 +640,8 @@ void renderPixel(const Model& model, const RenderArgs& args,
         }
 
         const HitInfo info = getHitInfo(model, ray, hit, &rayDiff);
-        if (!hasBC) { baseColor = info.baseColor; normal = info.surfaceNormal; hasBC = true; }
+        if (!hasBC) { baseColor = info.baseColor; normal = info.surfaceNormal; hasBC = true;
+                      primaryMatID = info.materialID; }
 
         if (glm::length(info.emission) > 1e-6f) {
             acc_em += info.emission;
@@ -724,11 +730,24 @@ void renderPixel(const Model& model, const RenderArgs& args,
     }
 
 float invS = 1.0f / float(args.spp), invS2 = invS * invS;
+// P (2026-11-28): per-material first-hit indirect scale (mirror of the GPU
+// trace kernel; the MENU chalkboard is 97% indirect-lit and 1.65x the plate).
+{
+    const auto& mats = model.materials();
+    if (primaryMatID >= 0 && primaryMatID < int(mats.size())) {
+        const float isc = mats[primaryMatID].indirectScale;
+        if (isc != 1.0f) {
+            acc_Id *= isc; acc_Is *= isc;
+            vId *= isc * isc; vIs *= isc * isc;
+        }
+    }
+}
 out.radiance_Dd = acc_Dd * invS;    out.radiance_Ds = acc_Ds * invS;
 out.radiance_Id = acc_Id * invS;    out.radiance_Is = acc_Is * invS;
 out.emission    = acc_em * invS;
 out.baseColor   = baseColor;
 out.normal      = normal;
+out.materialID  = primaryMatID;
 out.var_Dd = fmaxf(0.0f, vDd * invS2 - glm::dot(out.radiance_Dd, out.radiance_Dd));
 out.var_Ds = fmaxf(0.0f, vDs * invS2 - glm::dot(out.radiance_Ds, out.radiance_Ds));
 out.var_Id = fmaxf(0.0f, vId * invS2 - glm::dot(out.radiance_Id, out.radiance_Id));

@@ -152,7 +152,7 @@ float3 BSDF::eval(const float3& outDir) const {
         const float D  = GTR2(NdotH, alpha);
         const float3 F = Cspec0 + (1.0f - Cspec0) * schlickFresnel(LdotH);
         const float G  = smithG(NdotV, alpha) * smithG(NdotL, alpha);
-        result += D * F * G / (4.0f * NdotV * NdotL + 1e-8f);
+        result += D * F * G / (4.0f * NdotV * NdotL + 1e-8f) * surface.specularScale;
     }
 
     // ---- Clearcoat (GTR1) ----

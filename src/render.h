@@ -69,6 +69,8 @@ struct PerPixelData {
     // shadow profile (cone jitter averages over samples): 0 = shade, high =
     // sunlit. The split-tone keys warm/cool zones on this instead of luma.
     float  sunMask = 0;
+    // First-hit material index (AOV/debug; P0 material-level masks).
+    int    materialID = 0;
 };
 
 // ---- Ray Differential Functions ----

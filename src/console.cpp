@@ -263,6 +263,8 @@ void Console::run() {
                 auto& rF = materialData.roughnessFactors;
                 auto& mF = materialData.metallicFactors;
                 auto& sF = materialData.specularFactors;
+                auto& sScale = materialData.specularScales;
+                auto& iScale = materialData.indirectScales;
                 auto& opF = materialData.opacities;
                 auto& ioF = materialData.iors;
                 auto& bcTexIds = materialData.baseColorTexIds;
@@ -329,6 +331,8 @@ void Console::run() {
                 hostMat.roughnessFactors = rF.data();
                 hostMat.metallicFactors  = mF.data();
                 hostMat.specularFactors  = sF.data();
+                hostMat.specularScales   = sScale.data();
+                hostMat.indirectScales   = iScale.data();
                 hostMat.opacities        = opF.data();
                 hostMat.iors             = ioF.data();
                 hostMat.emissionFactors  = emF.data();
@@ -542,6 +546,7 @@ void Console::run() {
                 Gbuffer[i].metallic      = ppd.metallic;
                 Gbuffer[i].specular      = ppd.specular;
                 Gbuffer[i].opacity       = ppd.opacity;
+                Gbuffer[i].materialID    = ppd.materialID;
             }
 
             // Bistro interior: linear exposure (no Reinhard) to preserve saturation.

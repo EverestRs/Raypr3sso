@@ -15,6 +15,7 @@ struct HitInfo {
     float3 baseColorFine;
     float3 emission;
     float  specular;
+    float  specularScale = 1.0f;  // P2: scales the whole specular lobe
     float  roughness;
     float  metallic;
     float  opacity;

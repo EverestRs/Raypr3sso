@@ -31,7 +31,7 @@ public:
     struct MaterialData {
         std::vector<float3> baseColorFactors;
         std::vector<float3> emissionFactors;
-        std::vector<float> roughnessFactors, metallicFactors, specularFactors;
+        std::vector<float> roughnessFactors, metallicFactors, specularFactors, specularScales, indirectScales;
         std::vector<float> opacities, iors;
         std::vector<int> baseColorTexIds, normalTexIds;
         std::vector<int> roughnessTexIds, metallicTexIds, emissionTexIds;

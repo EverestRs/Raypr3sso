@@ -84,6 +84,8 @@ GPUModelData uploadModelToGPU(const float3* verts, int numVerts,
     upMat(data.materials.roughnessFactors,  matBuf.roughnessFactors,  matBuf.numMaterials * sizeof(float), "r");
     upMat(data.materials.metallicFactors,   matBuf.metallicFactors,   matBuf.numMaterials * sizeof(float), "m");
     upMat(data.materials.specularFactors,   matBuf.specularFactors,   matBuf.numMaterials * sizeof(float), "s");
+    upMat(data.materials.specularScales,    matBuf.specularScales,    matBuf.numMaterials * sizeof(float), "ss");
+    upMat(data.materials.indirectScales,    matBuf.indirectScales,    matBuf.numMaterials * sizeof(float), "isc");
     upMat(data.materials.opacities,         matBuf.opacities,         matBuf.numMaterials * sizeof(float), "o");
     upMat(data.materials.iors,             matBuf.iors,             matBuf.numMaterials * sizeof(float), "ior");
     upMat(data.materials.emissionFactors,   matBuf.emissionFactors,   matBuf.numMaterials * sizeof(float3), "em");
@@ -145,6 +147,8 @@ void freeGPUModel(GPUModelData& data) {
     cuf(data.materialIds); cuf(data.bvhNodes);
     cuf(data.materials.baseColorFactors); cuf(data.materials.roughnessFactors);
     cuf(data.materials.metallicFactors); cuf(data.materials.specularFactors);
+    cuf(data.materials.specularScales);
+    cuf(data.materials.indirectScales);
     cuf(data.materials.opacities); cuf(data.materials.iors);
     cuf(data.materials.emissionFactors); cuf(data.materials.transmittingColors);
     cuf(data.materials.baseColorTexIds); cuf(data.materials.normalTexIds);

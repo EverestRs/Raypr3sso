@@ -88,6 +88,17 @@ public:
     float  roughnessFactor{0.8f};
     float  metallicFactor{0.0f};
     float  specularFactor{0.04f};
+    // P2 (2026-11-27): per-material scale on the ENTIRE specular lobe,
+    // including the Fresnel grazing term (which dominates dark metals).
+    // Used for the Streetlight_Metal lamp post / hanging-basket bowl;
+    // 1.0 = unchanged, so other materials stay byte-identical.
+    float  specularScale{1.0f};
+    // P (2026-11-28): per-material scale on the INDIRECT AOVs (Id+Is) of the
+    // first hit. The MENU chalkboard is 97% indirect-lit and reads 1.65x the
+    // official plate, while direct sun is ~0%; scaling albedo would also dim
+    // the white lettering, so the received GI is scaled instead. 1.0 = no-op
+    // (byte-identical for every other material).
+    float  indirectScale{1.0f};
     float  opacity{1.0f};
     float  ior{1.0f};
     float3 emissionFactor{0.0f};
@@ -140,6 +151,8 @@ struct GPUMaterialBuffer {
     float*  roughnessFactors;
     float*  metallicFactors;
     float*  specularFactors;
+    float*  specularScales;      // P2: whole specular-lobe scale (default 1)
+    float*  indirectScales;      // P: first-hit indirect AOV scale (default 1)
     float*  opacities;
     float*  iors;
     float3* emissionFactors;

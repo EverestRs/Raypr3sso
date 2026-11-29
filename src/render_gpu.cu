@@ -430,7 +430,8 @@ __device__ float3 gpu_evalBSDF(const float3& inDir, const float3& outDir,
         float3 F = F0 + (make_float3(1,1,1) - F0) * sf;
         float D = gpu_GTR2(NdotH, alpha);
         float G = gpu_smithG(NdotV, alpha) * gpu_smithG(NdotL, alpha);
-        float3 spec = D * F * G / (4.0f * NdotV * NdotL + 1e-8f);
+        float3 spec = D * F * G / (4.0f * NdotV * NdotL + 1e-8f)
+                    * surface.specularScale;
         result.x += spec.x; result.y += spec.y; result.z += spec.z;
     }
 
@@ -526,7 +527,8 @@ __device__ float3 gpu_evalSpecularOnly(const float3& inDir, const float3& outDir
         float3 F = F0 + (make_float3(1,1,1) - F0) * sf;
         float D = gpu_GTR2(NdotH, alpha);
         float G = gpu_smithG(NdotV, alpha) * gpu_smithG(NdotL, alpha);
-        float3 spec = D * F * G / (4.0f * NdotV * NdotL + 1e-8f);
+        float3 spec = D * F * G / (4.0f * NdotV * NdotL + 1e-8f)
+                    * surface.specularScale;
         result.x += spec.x; result.y += spec.y; result.z += spec.z;
     }
 
@@ -1323,6 +1325,8 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
         info.emission = info.emission * emCol;
     }
     info.specular      = mb.specularFactors[matId] * (isFoliage ? d_foliageSpec : 1.0f);
+    info.specularScale = (mb.specularScales && matId < mb.numMaterials)
+                       ? mb.specularScales[matId] : 1.0f;
     info.roughness     = fmaxf(0.001f, roughnessVal);
     info.metallic      = metallicVal;
     info.opacity       = mb.opacities[matId] * bcTex.w;  // Alpha from baseColor
@@ -2105,6 +2109,7 @@ __device__ __noinline__ bool gpu_shadeBounce(
         split.metallic   = surface.metallic;
         split.specular   = surface.specular;
         split.opacity    = surface.opacity;
+        split.materialID = surface.materialID;
     }
 
     if (gpu_shadeEmitterHit(st, surface, model, ray, split, throughput, indS,
@@ -2232,6 +2237,7 @@ __global__ void __launch_bounds__(TILE_W * TILE_H, 2) renderKernel(
     float4*            outputPosition,
     float4*            outputGeomNormal,
     float4*            outputMaterial,
+    int*               outputMaterialID,
     unsigned int*      progressCounter,
     float*             outputSunMask)
 {
@@ -2262,6 +2268,7 @@ __global__ void __launch_bounds__(TILE_W * TILE_H, 2) renderKernel(
     float3 acc_base = {0,0,0}, acc_nrm = {0,0,0};
     float3 acc_pos = {0,0,0}, acc_geomNrm = {0,0,0};
     float4 acc_mat = {0,0,0,0}; // roughness, metallic, specular, opacity
+    int    acc_matID = 0;       // first-hit material index (AOV/debug)
 
     // Adaptive per-pixel sampling (自适应逐像素): with args.adaptiveStats
     // set, `spp` is only the budget — a pixel stops early once every AOV
@@ -2288,6 +2295,18 @@ __global__ void __launch_bounds__(TILE_W * TILE_H, 2) renderKernel(
             make_float2(float(args.width), float(args.height)));
         PerPixelData split;
         float3 rad = tracePath(useed, ray, model, skyTex, args, false, split);
+        // P (2026-11-28): per-material first-hit indirect scale (MENU board
+        // reads 1.65x the plate with 97% indirect). Applied before the AOV
+        // accumulation so variance/denoise guides stay consistent.
+        if (model.materials.indirectScales && split.materialID >= 0 &&
+            split.materialID < model.materials.numMaterials) {
+            const float isc = model.materials.indirectScales[split.materialID];
+            if (isc != 1.0f) {
+                split.radiance_Id *= isc;
+                split.radiance_Is *= isc;
+            }
+        }
+        if (s == 0) acc_matID = split.materialID;
         // NaN/Inf guard on accumulators
         auto clampF = [](float x) { return (isnan(x)||isinf(x)||x<-1e10f||x>1e10f) ? 0.0f : x; };
         split.radiance_Dd.x = clampF(split.radiance_Dd.x); split.radiance_Dd.y = clampF(split.radiance_Dd.y); split.radiance_Dd.z = clampF(split.radiance_Dd.z);
@@ -2373,6 +2392,7 @@ __global__ void __launch_bounds__(TILE_W * TILE_H, 2) renderKernel(
         outputMaterial[idx] = make_float4(acc_mat.x*invSpp, acc_mat.y*invSpp,
                                           acc_mat.z*invSpp, acc_mat.w*invSpp);
     }
+    if (outputMaterialID) outputMaterialID[idx] = acc_matID;
 
     // Output variance: Var = E[X^2] - E[X]^2 (scalar per channel, averaged over RGB)
     if (outputVarDd) {
@@ -2415,6 +2435,7 @@ void renderGPU(GPURenderArgs args, GPUModelData model,
     float4 *gpuColor = nullptr, *gpuDD = nullptr, *gpuDS = nullptr, *gpuID = nullptr, *gpuIS = nullptr, *gpuEm = nullptr;
     float4 *gpuBase = nullptr, *gpuNrm = nullptr;
     float4 *gpuPos = nullptr, *gpuGeomNrm = nullptr, *gpuMat = nullptr;
+    int    *gpuMatID = nullptr;
     float *gpuVarDd = nullptr, *gpuVarDs = nullptr, *gpuVarId = nullptr, *gpuVarIs = nullptr;
     auto cu = [](cudaError_t e) { return e; };
 
@@ -2443,6 +2464,7 @@ void renderGPU(GPURenderArgs args, GPUModelData model,
     e = cudaMalloc(&gpuPos, pixelCount * sizeof(float4));
     e = cudaMalloc(&gpuGeomNrm, pixelCount * sizeof(float4));
     e = cudaMalloc(&gpuMat, pixelCount * sizeof(float4));
+    e = cudaMalloc(&gpuMatID, pixelCount * sizeof(int));
     // P1: first-hit direct-sun grade matte
     float* gpuSunMask = nullptr;
     e = cudaMalloc(&gpuSunMask, pixelCount * sizeof(float));
@@ -2491,7 +2513,7 @@ void renderGPU(GPURenderArgs args, GPUModelData model,
                                          gpuColor, gpuDD, gpuDS, gpuID, gpuIS, gpuEm,
                                          gpuVarDd, gpuVarDs, gpuVarId, gpuVarIs,
                                          gpuBase, gpuNrm,
-                                         gpuPos, gpuGeomNrm, gpuMat,
+                                         gpuPos, gpuGeomNrm, gpuMat, gpuMatID,
                                          gpuProgress, gpuSunMask);
 
     // Poll for kernel completion while drawing a progress bar, instead of a
@@ -2555,6 +2577,8 @@ void renderGPU(GPURenderArgs args, GPUModelData model,
     cu(cudaMemcpy(posBuf.data(),   gpuPos,   pixelCount * sizeof(float4), cudaMemcpyDeviceToHost));
     cu(cudaMemcpy(geomNrmBuf.data(), gpuGeomNrm, pixelCount * sizeof(float4), cudaMemcpyDeviceToHost));
     cu(cudaMemcpy(matBuf.data(),   gpuMat,   pixelCount * sizeof(float4), cudaMemcpyDeviceToHost));
+    std::vector<int> matIdBuf(pixelCount);
+    cu(cudaMemcpy(matIdBuf.data(), gpuMatID, pixelCount * sizeof(int), cudaMemcpyDeviceToHost));
     std::vector<float> sunMaskBuf(pixelCount);
     cu(cudaMemcpy(sunMaskBuf.data(), gpuSunMask, pixelCount * sizeof(float), cudaMemcpyDeviceToHost));
     // Read back variance buffers (for denoiser)
@@ -2590,6 +2614,7 @@ void renderGPU(GPURenderArgs args, GPUModelData model,
         output[i].metallic    = matBuf[i].y;
         output[i].specular    = matBuf[i].z;
         output[i].opacity     = matBuf[i].w;
+        output[i].materialID  = matIdBuf[i];
         output[i].sunMask     = sunMaskBuf[i];
         // Store variance for denoiser
         output[i].var_Dd = varDdBuf[i];
@@ -2603,6 +2628,7 @@ void renderGPU(GPURenderArgs args, GPUModelData model,
     cu(cudaFree(gpuID)); cu(cudaFree(gpuIS)); cu(cudaFree(gpuEm));
     cu(cudaFree(gpuBase)); cu(cudaFree(gpuNrm));
     cu(cudaFree(gpuPos)); cu(cudaFree(gpuGeomNrm)); cu(cudaFree(gpuMat));
+    cu(cudaFree(gpuMatID));
     cu(cudaFree(gpuVarDd)); cu(cudaFree(gpuVarDs));
     cu(cudaFree(gpuVarId)); cu(cudaFree(gpuVarIs));
     cu(cudaFree(gpuSunMask));
