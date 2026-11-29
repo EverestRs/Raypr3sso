@@ -206,15 +206,31 @@ inline const char* const kDaylightRig[] = {
     "RENDER_SPLIT_KEY=sun",
     "RENDER_SPLIT_WARM=0.08",
     "RENDER_SPLIT_COOL=0",          // no extra blue in the shade
-    "RENDER_INDIRECT_SCALE=0.48",
+    // Shadow fill (2026-11-28). Shadowed pixels are 87-94% indirect (Id), yet
+    // this rig scaled ALL depth>=1 contributions (sky ambient included) by
+    // 0.48 and ran AO at the 0.6 default, so the shaded side read ~9% dark vs
+    // the plate (480/320 abs: shadow p10 0.058 vs 0.067, p75 0.343 vs 0.399,
+    // mean 0.246 vs 0.272) while the sunlit side was 7% BRIGHTER (0.892 vs
+    // 0.835) — i.e. too much contrast, not a global exposure miss.
+    // A/B (480/320, adaptive off so energyGain=1): 0.52/0.50 lands shadow
+    // mean 0.259, p10 0.065, p75 0.359, global median 0.336 (was 0.319);
+    // 0.55/0.45 overshoots the lower mid (global P25 0.201 vs plate 0.163).
+    // Sunlight is untouched, so this only raises bounced/ambient light and
+    // adds no blue (SPLIT_COOL stays 0).
+    "RENDER_INDIRECT_SCALE=0.52",
+    "RENDER_AO_STRENGTH=0.50",
     // Daylight look: bloom off (the Clum>=1 threshold fires on the sunlit
     // street and the multi-scale glow washed the lamps/signs), and the
     // interior blocker fills the empty shell behind the windows.
     "RENDER_BLOOM=0",
     "RENDER_INTERIOR_BLOCKER=1",
     // Street lamps off in daylight (the plate's lanterns are amber glass lit
-    // by ambient): dim the emission, tint the red glass toward amber.
-    "RENDER_LAMP_TINT=1.0 2.3 8.0",
+    // by ambient): dim the emission. The lantern hue now comes from the
+    // amber emission map decoded at gamma 2.2 (gpu_scene.cpp, 2026-11-29);
+    // the G/B lift finishes the match to the plate's lantern color
+    // (mean R/G 1.47, R/B 2.73 vs official 1.44 / 2.78). The old (1,2.3,8)
+    // compensated a pow5 crush that no longer exists.
+    "RENDER_LAMP_TINT=1.0 1.75 4.5",
     "RENDER_LAMP_GAIN=0.15",
     // Foliage (P0/P1, 2026-11-26): the leaf cards' material factor is white,
     // so these now run PER PIXEL on the sampled albedo in the kernel (the
@@ -240,19 +256,57 @@ inline const char* const kDaylightRig[] = {
     "RENDER_FOLIAGE_NORMAL_BEND=0.25",
     "RENDER_FOLIAGE_ROUGH_MIN=0.55",
     "RENDER_FOLIAGE_SPEC=0.50",
+    // P2 material fix (2026-11-27): the right lamp post and the hanging-basket
+    // bowl are the SAME Streetlight_Metal material (G-buffer metallic 0.99,
+    // rough 0.74), not Plantpots/UV. P0: their brightness is 87% indirect and
+    // Fresnel-grazing dominated, so a baseColor tint only moved 8%. 960/64 A/B
+    // vs the official plate: indirect scale 1.0 -> lamp 0.396 / basket 0.316,
+    // 0.6 -> 0.265/0.179, official 0.307/0.221; 0.72 hits both. The baseColor
+    // tint brings R/B 1.19 -> 1.35 (official post 1.30). Applied to rough
+    // metals only (metallic>0.9, roughness>0.6), CPU and GPU post paths.
+    // 2026-11-28: gain 0.68 -> 0.57. The shadow-fill change (INDIRECT 0.48 ->
+    // 0.52) lifted this 98%-indirect metal ~10%, landing it at +9% vs the plate
+    // (960/320 abs: 0.261 vs 0.239, 480/320 0.268 vs 0.248); 0.57 puts it back
+    // on target while the 0.72 rough-metal indirect scale is unchanged.
+    "RENDER_STREETLIGHT_METAL_GAIN=0.57",
+    "RENDER_STREETLIGHT_METAL_TINT=1.02 0.96 0.86",
+    "RENDER_METAL_INDIRECT_SCALE=0.72",
     // P0 texture filtering: the daylight path historically omitted these, so
     // every street-level texture was sampled bilinear-only (aliasing at
     // grazing angles, detail shimmer). Same chain the combined rigs use.
     "RENDER_MIPMAP=1",
     "RENDER_ANISO=4",
     "RENDER_AO=1",
+    // P1 (2026-11-27): AO radius is calibrated on the 480x265 canvas; this
+    // scales it by height/265 so 960 proxies and the 1920 delivery see the
+    // same world footprint (README 13.15; 1920 was ~0.033 luma brighter).
+    // Deliberately daylight-only so the interior/combined calibs are untouched.
+    "RENDER_AO_RES_SCALE=1",
     "RENDER_OIDN=1",
-    // Multi-scale albedo-guided detail transfer (Laplacian 3/7/15 px).
-    // Gain 2.0 measured +2 HF points over off at 512spp (the old single
-    // 3x3 knob was dead weight: +1.7% for a 67% gain increase). The
-    // reference HF contains substantial MC noise, so the true texture
-    // loss is milder than the raw 0.52x ratio suggests.
-    "RENDER_DENOISE_DETAIL=2.0",
+    // MENU glass cover (MenuSign_02_Glass, id 47): in the standalone exterior
+    // there is no interior behind this small wall sign, so a dielectric glass
+    // (ior 1.5, opacity<0.99) transmits the HDRI sky and the pane glows bright
+    // blue/white — 3.19x the official plate (0.351 vs 0.110). Same root cause
+    // as the Q1 window fix (gpu_scene.cpp); windows are saved by the interior
+    // blocker, this sign is not. >=0.99 flips isDielectric false -> opaque dark
+    // panel (0.220), the closest match available without modeling a back face.
+    // Any value in (0,0.99) looks identical (Fresnel only sees ior), so 0.1 was
+    // the worst choice. specScale 0.3 keeps the dark panel from catching sky.
+    "RENDER_MENU_GLASS_SPEC=0.3",
+    "RENDER_MENU_GLASS_OPACITY=0.99",
+    // MENU chalkboard (MenuSign_01, id 48). It is 97% indirect-lit (AOV 480/64:
+    // Dd+Ds 0.3%, sunmask 0) yet renders 1.63x the plate (0.429 vs 0.263); the
+    // facade GI is over-bright. Scaling this material's first-hit indirect AOVs
+    // (CPU render.cpp / GPU trace kernel) lands the board at 0.260 vs 0.263
+    // without dimming the white lettering via albedo. Only this material moves.
+    "RENDER_MENU_SIGN_INDIRECT_SCALE=0.55",
+    // P2b (2026-11-27): the 2.0 detail re-injection over-sharpened the
+    // shadowed cobbles (1:1 white speckle) and the facade/awning vs the
+    // official plate. 960/64 + 1920/64 A/B: detail 0 lowers the cobble HF
+    // 18% (delivery-scale), facade 7%, awning 8%; global median
+    // 0.3646->0.3603 (official 0.3483). LOD 1.25 also softens but darkens the
+    // global median 0.025 (rejected). Detail 0 is the tone-neutral lever.
+    "RENDER_DENOISE_DETAIL=0",
     "RENDER_DENOISE_DETAIL_SCALES=3",
     "RENDER_DENOISE_DETAIL_DECAY=0.7",
     "RENDER_DENOISE_NOISE_TARGET=0.12",
