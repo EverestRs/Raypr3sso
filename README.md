@@ -1067,6 +1067,8 @@ RENDER_TONEMAP=aces RENDER_SKY_FOCUS_DIM=0.05 RENDER_SKY_FOCUS_CONE=15
 
 **使用建议**：生产渲染继续走 megakernel（同图快 ~24%）；波前用于大分支场景研究、排序/分批实验基线，或显存充足时的等价替代。自适应采样两管线通用，是高 SPP 无噪渲染的实际杠杆。
 
+> **本条已于 2026-11-29 被 13.16 推翻**：此后新增的按材质间接光缩放、发光 gamma、叶卡着色等分支把 `renderKernel` 的寄存器压力推到 `REG:128 + 2752B spill`（占用率 25%），1080p 交付帧实测波前反超 **2.06~2.40×**。当前交付默认 = `RENDER_WAVEFRONT=1`（≥1080p；小分辨率预览仍走单体，波前在 480p 慢 13%）。
+
 ### 13.10 真白天 HDRI 标定（2026-09-23：替换黄昏 HDRI，对齐官方白天外景）
 
 13.6 的残差结论（"黄昏 HDRI 染蓝替代不了真白天"）在本轮落地执行：从 Poly Haven 拉取正午晴空 `qwantani_noon_puresky_4k.hdr`（太阳 el≈50°，与标定的 delta 太阳 el=55° 仅差 5°），替换仓库自带黄昏 HDRI。
@@ -1208,6 +1210,33 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 **预览与交付的色调差异根因**：AO 半径是像素单位（`RENDER_AO_RADIUS=12`）。480p 下 12px 覆盖约 2.5% 画面宽度，1920p 下只剩 0.6%，屏幕空间 AO 大幅减弱 → 1920 帧的阴影/中间调比 480 标定亮 ~0.03。因此 480 基线不能用于 1920 帧。已新增 `scripts/daylight_baseline_1920.json`，`check_daylight_baseline.py` 按图像宽度自动选择 480 预览 / 1920 交付基线。后续若做分辨率无关 AO（世界尺度或按高度缩放半径），属于有意的色调变更，需同步更新 1920 基线。
 
 残留：全局暖偏（R/B 1.186 vs 0.978）、灯杆金属与花盆过亮、叶片饱和度略高（sat 0.351 vs 0.376 已接近，但叶面高光仍偏亮）。
+
+### 13.16 交付管线切换到波前（2026-11-29，1920 交付帧 2.4× 提速 + 逐位 parity）
+
+起因：1920×1061/2010spp 交付帧要跑 2.4~3.8h。取证结论是**架构 + 硬件代际**，不是代码 bug：`renderKernel` 把整条路径放在寄存器里逐反弹循环，加了 13.12/13.15 的按材质缩放、发光 gamma、叶卡分支后 `REG:128 + STACK:2752B spill`，占用率被钉在 25%；`nvidia-smi dmon` 实测 SM 95%、显存带宽仅 9~18% —— 典型**延迟受限**（内核注释自认 memory-latency bound）。V100 无降频（1380MHz），单路径 ~37 万 SM 周期。13.9 当年"生产继续走 megakernel"的建议正是在这次回归之后失效的。
+
+**先补 parity 缺口，再切路径**。审查 `render_wavefront.cu` 发现 13.12 之后新增的两件事只在单体路径实现，波前路径静默缺失：
+
+1. `wfAccumKernel` 没有应用 `Material::indirectScale`（按材质首命中间接光缩放）——意味着 13.14/13.15 的 MENU 黑板修复在波前管线上**完全不生效**（id48 亮度会回到 0.42 而不是 0.27）；
+2. `WFPixelAccum` 没有 `matID`、`wfFinalizeKernel` 不输出、host 不回读——AOV 的 materialID 通道（分区验收脚本的掩码来源）整条丢失。
+
+修复严格按单体顺序移植（scale→matID→clampF→sum→sum²→++n→收敛判定，缩放作用在 clamp **之前**，因此均值与方差同时看到缩放后的 Id/Is，与 [render_gpu.cu](file:///home/biwenbin/VSCodeProjects/RenderEngine/src/render_gpu.cu) 逐位同序）。
+
+**逐位验证（960×530@320，`RENDER_ADAPTIVE_SPP=0`，同二进制仅切 `RENDER_WAVEFRONT=0/1`）**：PNG 数组 `array_equal=True`、max diff **0/255**；`gbuffer(17ch)/rad_Dd/Ds/Id/Is/sunmask` 全部 max diff **0**；materialID 通道 100% 一致（97.4% 非零、83 个材质）；MENU id48 luma 两路径同为 0.2654（修复值在波前生效的直接证据）。
+
+**性能**：
+
+| 口径 | megakernel | wavefront | 提速 |
+|---|---|---|---|
+| 1920×1061@64spp（同会话背靠背 A/B） | 455.92s | 221.64s | **2.06×** |
+| 480×270@256spp | 236.05s | 270.93s | 0.87×（小分辨率反而慢） |
+| 1920×1061 交付帧（预算 2048/自适应） | 8701s（`delivery_shadow`） | **3628s**（`delivery_wf`） | **2.40×** |
+
+交付帧吞吐 4.09e9 paths / 3628s ≈ 1.13M paths/s（单体同图 ≈ 0.47M）。两帧 ADAPTSTAT 有效样本量一致（avg 2010.0 vs 2009.4，earlyStop 1.9%），所以提速不是靠少采样换来的。**小分辨率预览不要开波前**（每样本 30+ 次 launch/同步的固定开销 + 每路径 ~324B 显存往返，480p 下净亏 13%）；建议 ≥1080p 才用。
+
+**1920 交付帧质量验收（`output_gpu/delivery_wf/`，含 13.14 琥珀灯罩修复）**：`check_daylight_baseline.py` 1920 基线门槛**全 PASS**（global median 0.363 / mean 0.414 / p10 0.080 / p25 0.191 / p75 0.586 / blown 0.0046；cobbleFg 0.794、facadeGreen 0.247、awning 0.209、topStrip 0.379、vespa 0.299；吊篮 sat/green/glow 6 项全过）；`validate_report.py` 6/6 PASS（MENU 板 0.276 vs 官方 0.264、玻璃 0.101 vs 0.105、灯杆金属 0.255 vs 0.228、卵石 0.717 vs 0.690）；阴影分区 mean 0.274 vs 官方 0.272；灯罩 (0.791,0.514,0.243) R/G 1.54 / R/B 3.25（官方 R/G 1.44 / R/B 2.84，已脱离纯红，仍略偏暖）。与上一版单体交付帧对比：materialID 100% 一致、三个分区 luma 差在第 4 位小数、mean |diff| 0.646/255、>2 级仅 1.73% 像素——差异集中在灯罩，即本轮有意的 gamma 变更。
+
+**结论**：交付默认改为 `RENDER_WAVEFRONT=1`（1080p+）；两管线的字节级等价性由 `output_gpu/_tmp/parity_check.py` 守护，任何只加在单体侧的按材质缩放 / AOV 输出，都必须同步移植到 `wfAccumKernel`/`wfFinalizeKernel`，否则波前帧会静默丢效果。注意波前默认**不打进度条**（每 8 个样本一次 D2H 同步会拖慢主循环），`RENDER_VERBOSE=1` 可恢复。
 
 ## 许可证
 
