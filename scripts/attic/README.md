@@ -27,6 +27,7 @@ env 与标定基线是 2026-09 时的状态，结果不保证可复现。
 | `render_bistro_final_daylight.sh` | v9 白天外景交付（§13.6 光照 rig） |
 | `render_bistro_exterior_daylight.sh` | §13.6 黄昏 HDRI 染蓝天光版 |
 | `render_final_both.sh` | megakernel/wavefront 双渲染最终交付 |
+| `adaptive_ab.py` | 自适应采样预算 A/B（分区亮度 + `var_*` 反算噪声 + 帧差）。对应实验见 §13.16：`thresh 0.02→0.04 / min 48→32` 在本场景只省 1.1% 样本、噪声不变，已否决 |
 
 这些脚本里的 **band LUT 值已全部删除**——它们拟合自镜像贴图，是 UV
 错误的补偿，不能复用。输出已移到 `output_gpu/archive_pre_uvfix/`。
