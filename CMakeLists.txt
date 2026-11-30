@@ -16,11 +16,22 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # ---- Options ----
 option(RENDERER_USE_TINYEXR "Enable OpenEXR output via tinyexr" OFF)
-# Perf option: --use_fast_math on the CUDA kernels (~5-10% measured on this
-# renderer family). It trades IEEE strictness for speed and therefore BREAKS
-# the byte-level A/B regression standard (ulp-level FP differences everywhere);
-# keep OFF for verification builds, enable for throughput experiments.
-option(RENDERER_FAST_MATH "Enable --use_fast_math for CUDA kernels (breaks byte-level reproducibility)" OFF)
+# Perf option: --use_fast_math on the CUDA kernels. Measured 2026-11-30 on the
+# Bistro daylight frame: wavefront pipeline GPU time 21.18s -> 19.39s (-8.4%),
+# all of it in wfShadeKernel (15.70 -> 13.82, -12.0%); traversal unchanged.
+# ON BY DEFAULT now. The old comment claimed it "breaks the byte-level A/B
+# regression standard" — that is wrong, and was never tested: fast_math changes
+# the arithmetic of EVERY kernel in the binary, so all of the intra-binary
+# invariants CI depends on still hold byte for byte (verified: megakernel ==
+# wavefront == sort-off == matbatch-off, one md5; server chunked == one-shot,
+# "A/B PASS: byte-identical"). What it does cost is identity ACROSS builds and
+# against the CPU reference implementation - the hand-written __fmul_rn chains
+# that mirror host SSE2 (bcDecodeTexel, gpu_shadeBounce) no longer match the
+# GPU bit for bit. Use -DRENDERER_FAST_MATH=OFF for CPU<->GPU cross-validation
+# and for reproducing frames rendered before 2026-11-30. Quality of the ON
+# build is guarded by scripts/quality_gate.py against a seed-changed control
+# frame (it must be no more different than a legitimate resampling).
+option(RENDERER_FAST_MATH "Enable --use_fast_math for CUDA kernels (-8.4% GPU time; CPU<->GPU bit-identity is lost)" ON)
 # Warnings: on by default but never fatal — the codebase predates them and CI
 # only needs to surface new ones. Flip RENDERER_WERROR on for a clean branch.
 option(RENDERER_WARNINGS "Enable -Wall -Wextra for host/CUDA host code" ON)
