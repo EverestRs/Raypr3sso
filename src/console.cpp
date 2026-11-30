@@ -421,7 +421,18 @@ void Console::run() {
                 gpuArgs.spp = args.spp;
                 gpuArgs.pDirect = args.pDirect;
                 gpuArgs.maxDepth = args.maxDepth;
-                gpuArgs.baseSeed = 0x1234;
+                // RENDER_SEED=<unsigned> shifts the RNG stream WITHOUT touching
+                // anything else. Needed to separate a real regression from
+                // plain Monte-Carlo resampling: any candidate change can now be
+                // compared against a same-config, different-seed control frame
+                // (scripts/quality_gate.py) instead of against an assumed bound.
+                // Default 0x1234 keeps every existing frame reproducible.
+                uint32_t seed = 0x1234u;
+                if (const char* sv = std::getenv("RENDER_SEED")) {
+                    const unsigned long v = std::strtoul(sv, nullptr, 0);
+                    if (v) seed = uint32_t(v);
+                }
+                gpuArgs.baseSeed = seed;
 
                 // Per-render env/feature assembly — deliberately OUTSIDE the
                 // !gpuScene.ready() guard so every render (including repeat
