@@ -1289,7 +1289,7 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 | **`(256,3)`（采用）** | **80** | **1536** | **20266 (−24.6%)** | **86.3 / 85.3 / 84.8s（均值 85.5，−8.9%）** |
 | `(256,4)` | 64 | 1568 | 20503 (−23.8%) | — |
 
-三对样本完全分离（lb3 最大值 86.3 < nolb 最小值 92.2），且墙钟差 8.2s ≈ 内核差 6.6s，两个口径互洽。交付帧（2010spp）内核占比升到 ~96%，故墙钟收益接近内核收益：3628s → 约 **2800s（1.29×）**，且**不需要重渲**——产物逐位相同：spill 只是把数值原样搬到 local memory，不改任何算术，960×530@320 与改动前参考帧 `array_equal=True`、PNG max diff 0，gbuffer(17ch)/rad_Dd/Ds/Id/Is/sunmask 全部 max diff 0，materialID 100% 一致。
+三对样本完全分离（lb3 最大值 86.3 < nolb 最小值 92.2），且墙钟差 8.2s ≈ 内核差 6.6s，两个口径互洽。交付帧（2010spp）内核占比升到 ~96%，故墙钟收益接近内核收益——**端到端实测见 13.19 末段（2567s，与外推一致）**。且**不需要重渲**——产物逐位相同：spill 只是把数值原样搬到 local memory，不改任何算术，960×530@320 与改动前参考帧 `array_equal=True`、PNG max diff 0，gbuffer(17ch)/rad_Dd/Ds/Id/Is/sunmask 全部 max diff 0，materialID 100% 一致。
 
 修复后 shade 仍占 78%、trace 21%。后续试验过的两条路都没通过（数据见 13.19）：BC 块调色板上提（省 2.4/4 次块读取）与 NEE 辅助函数 `__forceinline__`→`__noinline__`（怀疑其活跃值并进调用者寄存器池）。前者 REG 不变但 STACK +272B、墙钟无收益；后者在同样配额下 STACK 反而更高（1616 vs 1536），说明**决定一切的只是 launch_bounds 的配额**，内联限定符不改变内在压力。再往上推占用率（`(256,6)` → REG:40 / 48 warp / 75% 占用率）三对交错全部更慢（89.6s vs 85.7s）——spill 增长吃掉了多出的 warp，**37.5% 就是当前结构的拐点**。
 
@@ -1311,7 +1311,26 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 | 分解 | `wfShadeKernel` 15.70→13.82（**−12.0%**），`wfTraceKernel` 4.45→4.53 不变 —— 与"只改算术、不改遍历"一致 |
 | 质量门禁（对照标定） | **PASS**：`>16LSB` 1.59%（对照 10.39%）、`>4LSB` 19.66%（对照 54.98%）、max 92（对照 139）、RSE 比 ≤1.005、火苗 0.203% vs 0.202%、偏置 −0.008% FS —— **它与基准帧的差异比"同一套代码换个随机数"还小** |
 | CI 字节不变量 | `mega == wf == 关排序 == 关分批` 四条 md5 相同；服务端 `chunked == one-shot` **byte-identical**（Dd/Ds/Id/Is/Em 逐项 identical）；cancel 冒烟 PASS |
-| 交付影响 | 3628s → 约 **3340s**；累计相对最初单体管线内核时间约 **−31%** |
+| 交付影响 | 端到端实测见下 |
+
+**端到端交付帧实测（2026-12-01，`output_gpu/delivery_wf_fm/`，与上一节的外推对照）**：用当前构建（launch_bounds + fast_math 默认 ON）跑同一 1920×1061/自适应 2048 配置，GPU 空闲（无同卡进程、1380MHz 无降频）：
+
+| 口径 | 墙钟 | 相对上一版波前帧 | 相对原始单体 |
+|---|---:|---:|---:|
+| 原始单体 `delivery_shadow` | 8701s | — | 1.00× |
+| 波前 `delivery_wf`（fast_math OFF） | 3628s | 1.00× | 2.40× |
+| **`delivery_wf_fm`（launch_bounds + fast_math）** | **2567s** | **1.41×** | **3.39×** |
+
+`Done in 2535.8s`（console 计时）、有效 2009.4 spp（与基准 2009.4 相同，earlyStop 1.9%）、2.4e9 paths/2536s ≈ 0.81M paths/s。**外推得到验证**：按"内核 −24.6% × −8.4%"外推 ~2506s，实测 2536s，误差 1.2%。
+
+验收（全部 PASS，`output_gpu/delivery_wf_fm/acceptance.txt`）：
+
+- `quality_gate.py`（以 `delivery_wf` 为参照）：各分区中位亮度漂移 ≤0.24%、噪声 RSE 比 0.999–1.002、火苗 0.635% vs 0.636%、有符号偏置 −0.006/255；`>16LSB` 1.64%、max 96（无 1920 对照帧，仅告警）。
+- `check_daylight_baseline.py` 1920 基线：**17/17 PASS**（median 0.363、mean 0.414、p25 0.191、p75 0.586、blown 0.0046；五个分区与吊篮 6 项全过）。
+- `validate_daylight_report.py`：**6/6 PASS**（MENU 0.276/0.264、玻璃 0.101/0.105、灯杆 0.255/0.228、卵石 0.716/0.690）。
+- 阴影分区 mean **0.274**（官方 0.272）；灯罩 (0.791,0.514,0.243) R/G 1.54 / R/B 3.25（官方 1.44/2.84）——与琥珀修复版**完全一致**。
+
+即：**1.41× 的提速没有换来任何可测的质量变化**。
 
 **旧注释把代价记错了地方。** CMakeLists 原文断言 fast_math "BREAKS the byte-level A/B regression standard"——那是未经验证的猜测。**同一次构建内**所有内核统一受影响，所以项目赖以回归的那些 A/B 字节不变量（跨路径、跨开关、跨分块）全部保持，CI 照常绿。真正失去的是**跨构建与跨实现**的一致性：CPU 参考实现与 GPU 不再逐位相同，`bcDecodeTexel` 里为对齐 host SSE2（无 FMA）手写的 `__fmul_rn/__fsub_rn` 链失去意义。做 CPU↔GPU 互验、或复现 2026-11-30 之前的帧，需用 `-DRENDERER_FAST_MATH=OFF` 构建；已入库的 `delivery_wf` 帧属于后者，仍然有效（fast_math 帧与其在统计上不可区分）。
 
