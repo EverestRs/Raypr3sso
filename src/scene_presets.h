@@ -324,6 +324,21 @@ inline const char* const kDaylightRig[] = {
     // 0.753/0.777, awning 0.191/0.192, topStrip 0.355/0.320, vespa 0.248/0.364
     // (vespa/facade residual is GI, not tone). Exposure unchanged at 0.65.
     "RENDER_CURVE=0,0 0.08,0.03986 0.16,0.11298 0.25,0.28563 0.35,0.42959 0.5,0.50911 0.65,0.6063 0.8,0.89069 1,1",
+    // NEE area-light samples per rough hit (2026-12-01 A/B: 960x530, wavefront,
+    // adaptive off, 320 spp, same seed; steady-state wall 147.3s at K=4).
+    //   K=3 128.9s (-12.5%), K=2 109.5s (-25.7%) — NEE is 53% of kernel time
+    //   and scales linearly with K.
+    // Quality (scripts/quality_gate.py, ref=K4 + seed control): RSE ratio
+    // 0.99-1.01 in every sunmask zone (shadow 0.2015->0.2018 at K=2), global
+    // median -0.19%, fireflies 0.203->0.204%, pixel diffs BELOW the seed
+    // control. The only flagged item is the 862-px MENU-glass ROI (-1.28% vs
+    // control -0.47%), which cannot be NEE: that ROI is 97.8% indirect and its
+    // Dd share is 0.2%, and the shift is non-monotonic in K (-1.63% at K=3)
+    // => resampling noise; the ROI's 8-bit median alone moves 7% across
+    // identical-config seeds.
+    // This rig's lamps are dimmed (LAMP_GAIN 0.15, emission scale 0.008), so
+    // NEE carries little energy here; indoor presets keep the K=4 default.
+    "RENDER_NEE_K=2",
     "RENDER_ADAPTIVE_SPP=1",
     "RENDER_ADAPTIVE_MIN=48",
     "RENDER_ADAPTIVE_THRESH=0.02",

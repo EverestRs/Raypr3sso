@@ -1,8 +1,10 @@
 #!/bin/bash
-# 1920x1061 daylight delivery frame (the frame README 13.16/13.19 was accepted on).
+# 1920x1061 daylight delivery frame (the frame README 13.16/13.19/13.20 was
+# accepted on; current config = delivery_wf_k2, ~1928s on an idle V100).
 # Wavefront path (RENDER_WAVEFRONT=1) + adaptive SPP (thresh 0.02 / min 48 /
 # budget 2048) + AOV dump so scripts/validate_daylight_report.py and
-# scripts/check_daylight_baseline.py can run on it.
+# scripts/check_daylight_baseline.py can run on it. NEE K=2 comes from the
+# daylight preset rig (kDaylightRig), not from an env override here.
 #   usage: scripts/render_delivery_daylight.sh [out_dir]   (default output_gpu/delivery_wf)
 set -u
 cd "$(dirname "$0")/.." || exit 1
