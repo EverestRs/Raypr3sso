@@ -410,9 +410,14 @@ direction = 用户指定             # 视线方向
 | `RENDER_EMI_LOBE/UNIFORM/AXIS` | 1 / 0 / 0 | Falcor Lambert 发光体：按三角形自身法线加权，无向上漏光 |
 | `RENDER_FIXTURE_EMI_GAMMA` | 2.2 | 灯罩发光贴图按 sRGB 解码（FBX 存储域与 Falcor 一致） |
 | `RENDER_WINE_FIDELITY` | 1 | pyscene 的玻璃/酒液光学参数：玻璃 ior 1.55、液体 1.33、冰 1.31，酒瓶/红酒/白酒/啤酒带 pyscene 原值 Beer 定律吸收系数；并按 pyscene 覆盖 roughness/metallic（玻璃 0/0、冰 0.1/0） |
-| `RENDER_GLASS_THIN` | 1 | 官方图的薄玻璃是“几乎透明的直通 + 微弱白色反光”，不是反射暗房间的菲涅耳镜面。不透明度 <0.2 的玻璃走 α 混合直通路径，白 Sheen 由下一行控制，见 §13.24 |
-| `RENDER_GLASS_ENV` | 0.25 | 薄玻璃白 Sheen 的等效环境亮度（官方玻璃上的白色高光来自明亮环境，而非房间几何反射） |
-| `RENDER_SPEC_IBL` | 0.20 | 金属统一环境辐射：封闭室内一次追踪到不了官方台面/龙头/青铜的亮度，按 `0.65+0.35×rough` 权重补 0.20 环境项；只作用于金属与厚玻璃（不透明度 ≥0.2），不作用于 eta-1 电介质（石膏/木），见 §13.24 |
+| `RENDER_GLASS_THIN` | 1 | 官方图的薄玻璃是“几乎透明的直通 + 微弱白色反光”，不是反射暗房间的菲涅耳镜面。不透明度 <0.2 的玻璃走 α 混合直通路径，反光由下两行控制，见 §13.24 |
+| `RENDER_GLASS_ENV` | 0.5 | 薄玻璃反光的等效环境亮度（官方玻璃上的白色高光来自明亮环境，而非房间几何反射） |
+| `RENDER_GLASS_SHEEN_MODE` | 2 | Falcor 式不透明度混合：0 旧平铺 Sheen、1 菲涅耳白纱（640 实测在 ENV 0.5 下呈乳白雾状，否决）、2 相机可见命中处追踪镜面射线按不透明度叠加发光体命中（灯罩/窗格火花高光）与平方掠射白边，见 §13.24 |
+| `RENDER_GLASS_TRANSMISSION` | 0.953 | 薄玻璃每穿越一次的透射系数：官方 α=0.0613 → 0.9387，我们的直通为 0.985，故 T=0.9387/0.985；同时校正罐内容物的双向穿越变暗 |
+| `RENDER_JAR_ROUGH` | 1.0 | 饼干/太妃罐内容物粗糙度覆盖（原 0.737 光泽贴图在罐内读作油亮，官方为哑光烤色） |
+| `RENDER_JAR_ALBEDO` | 0.85 | 罐内容物反照率缩放：同灯同玻璃下官方罐内为深烤棕、我们偏浅黄——罐区比值 1.35→1.20 |
+| `RENDER_SPEC_IBL` | 0.35 | 金属统一环境辐射：封闭室内一次追踪到不了官方台面/龙头/青铜的亮度，按 `0.65+0.35×rough` 权重补环境项；只作用于金属与走菲涅耳薄片路径的玻璃，不作用于 eta-1 电介质（石膏/木），见 §13.24 |
+| `RENDER_NORMAL_LOD_BIAS` | 2.5 | 法线贴图采样下移 2.5 个 mip：1:1 对比官方可见墙面灰泥/木纹微浮雕，基础 LOD 将其滤掉；分区中位无统计影响（640 探测确认） |
 | `RENDER_WB_STRENGTH` | 0.25（interior2 用 1.0） | Von Kries 灰世界白平衡：plate1 R/B 1.410→1.365（官方 1.356）、sat 0.303→0.285（官方去噪 0.285 / 原图 0.291）；plate2 用 1.0，R/B 1.244→1.231、sat 0.240→0.233（官方 1.207/0.228），见 §13.24 |
 | `RENDER_CURVE` | 16 点 S 曲线（每机位一条） | 对“去噪后的官方图”分位匹配（官方颗粒会夸大 p10/p90 差）；两条曲线均在交付 4096 spp 合成图上复拟合，见 §13.24 |
 | `RENDER_TONEMAP` | aces | 与 Falcor 显示变换一致 |
@@ -1521,9 +1526,12 @@ env -u LD_LIBRARY_PATH RENDER_TOKEN=devtoken RENDER_SHOWCASE_MODEL=bistro-delive
 
 **交付帧结果（2026-12-06，4096 spp）**：两帧由 `preset interior` / `interior2` 直接渲出（`output_gpu/interior_delivery/p1|p2/`），4096 spp 合成图（`c1`/`c2`）落盘后按实际 spp 复拟合曲线、`repost` 重新显影；`verify.sh` 实测 repost 与进程内 PNG **逐字节一致**（max|d|=0），因此交付 PNG 与“万次采样直出”是同一管线，只差按交付合成精调的曲线。最终显影参数全部烘焙进 `kInteriorRig` / `kInterior2Rig`，`preset` 单条命令可复现。
 
-- **plate1 全局**：median 0.331（官方 0.331）、mean 0.349（0.349）、p75 0.494（0.496）、p90 0.576（官方去噪 0.576 / 原图 0.588）、R/B 1.358（1.356）、sat 0.284（0.285）、blown 0.41%（0.48%）。分区（r/官方去噪）：ceiling 1.02、barFront 1.01、floorFg 1.02、chairsMid 0.96、wallLeft 0.91、canopyWood 1.07、backbar 0.84、wallRight 1.14——同前文已记录的灯光空间分布残差（右墙画框上方偏亮、左红墙偏暗且更饱和），全局曲线无法同时修正两个方向。
-- **plate2 全局**：median 0.385（官方 0.380）、mean 0.450（0.450）、p75 0.678（去噪 0.673）、p90 0.919（去噪 0.920）、R/B 1.231（1.207）、sat 0.233（0.228）、blown 3.40%（4.05%）。plate2 的灰世界更强（`kInterior2Rig` 里 `RENDER_WB_STRENGTH=1.0`，在合成图上 repost 实测：R/B 1.244→1.231、sat 0.240→0.233，色调分位不变）。分区：barFront 0.97、shelves 1.01、menu 1.01、chairsRight 0.93、taps 0.96、glass 0.84、barTop 0.87、jars 1.34（饼干罐内容物亮度，多次弹射差异）。
-- **材质模型补充**（本次落地）：官方薄玻璃按 α 混合（直通 ×(1−α)³ + 白 Sheen，`RENDER_GLASS_THIN/GLASS_ENV`），玻璃区从 −40% 收敛到 −17%；金属/厚玻璃补统一环境项 `RENDER_SPEC_IBL`（`0.65+0.35×rough` 权重），Brushed_Metal/龙头/青铜从 −30% 收敛到 −5% 内。纹理保真用报告的 HF/中频表核对：中频段（2-8 px）render 0.019-0.053 vs 官方去噪 0.015-0.050，无纹理缺失（逐像素 HF 差主要来自官方 Monte-Carlo 颗粒）。
+- **plate1 全局**（二次微调后的最终交付）：median 0.331（官方 0.331）、mean 0.348（0.349）、p10 0.125（去噪 0.126）、p75 0.493（0.494）、p90 0.575（官方去噪 0.576 / 原图 0.588）、R/B 1.354（1.356）、sat 0.283（0.285）、blown 0.41%（0.48%）。分区（r/官方去噪）：ceiling 1.02、barFront 1.00、floorFg 1.00、chairsMid 0.98、canopyWood 1.08、wallLeft 0.91、backbar 0.84、wallRight 1.14——同前文已记录的灯光空间分布残差（右墙画框上方偏亮、左红墙偏暗且更饱和），全局曲线无法同时修正两个方向。
+- **plate2 全局**（最终交付）：median 0.384（官方 0.380）、mean 0.451（0.450）、p10 0.127（去噪 0.128）、p75 0.675（0.673）、p90 0.919（0.920）、R/B 1.221（1.207）、sat 0.232（0.228）、blown 3.45%（4.05%）。plate2 的灰世界更强（`kInterior2Rig` 里 `RENDER_WB_STRENGTH=1.0`）。分区：shelves 1.02、menu 1.01、taps 0.96、barFront 0.96、jars 1.14、chairsRight 0.92、glass 0.83、barTop 0.85（白盘堆区：官方高光截断成纯白，我们保留盘缘纹理与微绿反光，中位差主要来自该局部）。
+- **材质模型补充**（首轮落地）：官方薄玻璃按 α 混合（直通 ×(1−α)³ + 白 Sheen，`RENDER_GLASS_THIN/GLASS_ENV`），玻璃区从 −40% 收敛到 −17%；金属/厚玻璃补统一环境项 `RENDER_SPEC_IBL`（`0.65+0.35×rough` 权重），Brushed_Metal/龙头/青铜从 −30% 收敛到 −5% 内。纹理保真用报告的 HF/中频表核对：中频段（2-8 px）render 0.019-0.053 vs 官方去噪 0.015-0.050，无纹理缺失（逐像素 HF 差主要来自官方 Monte-Carlo 颗粒）。
+- **玻璃二次校准**（`RENDER_GLASS_SHEEN_MODE=2`、`RENDER_GLASS_TRANSMISSION=0.953`）：官方 6.1% α 混合玻璃的观感来自“追踪到的房间 + 灯罩/窗格火花 + 平方掠射白边”，不是白色 Fresnel 纱。模式 2 在相机可见的 α 混合玻璃命中处补一次深度 0 镜面追踪、取命中发光体为火花，叠加 `(schlick−0.0466)²` 白边；每折叠透射 0.953 对齐官方 α（0.953×(1−0.061)≈0.939 对官方每层 0.9387）。否决：模式 1（Fresnel 加权白纱，640 探测呈乳白雾状）、反射衰减 <1（统计接近但杯体发黑、灯罩玻璃连带全局能量 −7%）、alpha-cut 0（细玻璃丢失）。
+- **饼干罐与金属**（`RENDER_JAR_ROUGH=1.0`、`RENDER_JAR_ALBEDO=0.85`）：罐内容物解绑作者粗糙贴图（0.737 贴图在我们管线下偏亮偏油）并乘 0.85 albedo，jars 区 1.35→1.14；`RENDER_SPEC_IBL` 0.20→0.35，台面/龙头维持 −5% 内。否决：`RENDER_SPEC_IBL_UP`（仰角加权环境，barTop 反而 +18%，方向相反）。
+- **纹理**（`RENDER_NORMAL_LOD_BIAS=2.5`）：法线贴图降 2.5 mip 采样，1:1 下墙面灰泥/木纹微浮雕可见（HF/中频统计不变，纯视觉细节）。两条 `RENDER_CURVE` 均在二次渲染的 4096 spp 合成图上复拟合（`--fit`）：p1 R/B 1.364→1.354（官方 1.356）、p2 1.230→1.221，分位精确对齐；repost 复验仍 max|d|=0。
 - **复验**：`sh output_gpu/interior_delivery/verify.sh`（双图报告 + 合成分位拟合 + repost 一致性）；并排/分区 crop 在 `output_gpu/interior_delivery/report_p1|p2/`。
 
 ## 许可证
