@@ -1616,6 +1616,32 @@ __device__ __forceinline__ bool gpu_shadeEmitterHit(
 // ---- so tiny-but-near sources (hanging bulbs) get a fair sampling rate
 // ---- instead of their tiny global power share. K samples are averaged;
 // ---- variance of the direct estimate drops ~K×.
+//
+// ---- TEMPORARY PROBE (RENDER_NEE_PROBE) ---------------------------------
+// Queueing NEE shadow rays out of the shade kernel is the last remaining
+// optimization candidate. This probe measures its upside: visibility is not
+// needed to compute the contribution, so the whole NEE sample can be
+// pre-multiplied and the shadow ray deferred. Payloads are appended in
+// per-call segments (segBase/segLen) so a resolve pass can fold the K
+// samples back into the pixel. Transparency and MIS are omitted on purpose
+// (measurement only, image is expected to differ).
+struct NeeProbePayload {
+    float3 org, dir;
+    float  maxDist;
+    float3 c;          // throughput * ltEm*bsdf*|NdotL|/pdfSA*w*emLobe / K
+    float3 baseColor;
+    float  clampVal;
+    int    depth;
+    int    segBase;    // -1 = slot reserved but unused (all samples early-out)
+    int    segLen;     // valid at the segment head only
+    PerPixelData* split;
+};
+static_assert(sizeof(NeeProbePayload) == 80, "payload layout changed");
+
+__device__ NeeProbePayload* g_neeProbeQ = nullptr;
+__device__ int*             g_neeProbeCount = nullptr;
+__device__ int              g_neeProbeMode = 0;
+
 __device__ __forceinline__ float3 gpu_shadeAreaLights(
     GPUPathState& st, const HitInfo& surface, const GPUModelData& model,
     const GPURenderArgs& args, const Ray& ray, float3 throughput,
@@ -1630,6 +1656,19 @@ __device__ __forceinline__ float3 gpu_shadeAreaLights(
     // happens CPU-side (free) to make up for the extra variance
     const int K = (surface.roughness < 0.3f) ? 1 : min(8, max(1, args.neeK));
     float3 sumContrib = make_float3(0.0f, 0.0f, 0.0f);
+    // PROBE: reserve one contiguous segment per NEE call so the resolve pass
+    // can fold exactly this path's K samples (no atomics on radiance).
+    int probeBase = -1, probeCnt = 0;
+    if (g_neeProbeMode) {
+        probeBase = atomicAdd(g_neeProbeCount, K);
+        for (int j = 0; j < K; ++j) {
+            // Mark the slot unused: reserved but never written (all samples
+            // early-out). The trace kernel must skip these — a zero/stale
+            // direction makes the BVH traversal degenerate.
+            g_neeProbeQ[probeBase + j].segBase = -1;
+            g_neeProbeQ[probeBase + j].maxDist = -1.0f;
+        }
+    }
     for (int k = 0; k < K; ++k) {
         float totalW = 0.0f;
         for (int o = 0; o < model.numLightObjects; ++o) {
@@ -1683,6 +1722,40 @@ __device__ __forceinline__ float3 gpu_shadeAreaLights(
         // still a valid NEE direction; the BSDF is zero on the other side.
         float NdotL = dot(surface.surfaceNormal, wi);
         if (NdotL <= 0.0f && !gpu_foliageTransActive(surface)) continue;
+        // ---- PROBE: everything below the visibility test is computed up
+        // ---- front, the shadow ray is queued instead of traced inline.
+        if (g_neeProbeMode) {
+            float3 e1l = lt.v1 - lt.v0, e2l = lt.v2 - lt.v0;
+            float3 ln = normalize(cross(e1l, e2l));
+            float cosLight = fabsf(dot(wi, ln));
+            float3 bsdfVal = gpu_evalBSDF(-ray.direction, wi, surface);
+            if (isnan(bsdfVal.x) || isinf(bsdfVal.x)) bsdfVal = make_float3(0,0,0);
+            float pdfSA = ptPdf * distSq / max(cosLight, 1e-8f);
+            if (!(pdfSA > 0.0f) || dot(bsdfVal, bsdfVal) <= 1e-16f) continue;
+            float bsdfPdf = gpu_pdfBSDF(-ray.direction, wi, surface);
+            float w_nee = 1.0f;
+            if (bsdfPdf > 1e-8f) {
+                float pn2 = pdfSA * pdfSA;
+                float pb2 = bsdfPdf * bsdfPdf;
+                w_nee = pn2 / (pn2 + pb2 + 1e-16f);
+            }
+            const float3 ltEm = lt.emission * args.emissionScale;
+            NeeProbePayload& p = g_neeProbeQ[probeBase + probeCnt];
+            p.org = surface.position + wi * EPS_ZERO;
+            p.dir = wi;
+            p.maxDist = dist - 1e-4f;
+            p.c = ltEm * bsdfVal * fabsf(NdotL) / pdfSA * w_nee
+                * gpu_emissionLobe(model.materials, lt.matId, -wi, ln)
+                * throughput / float(K);
+            p.baseColor = surface.baseColor;
+            p.clampVal = (surface.roughness < 0.3f) ? 5.0f : 15.0f;
+            p.depth = depth;
+            p.segBase = probeBase;
+            p.segLen = 0;
+            p.split = &split;
+            ++probeCnt;
+            continue;
+        }
         bool occluded;
         float3 shadowTint = gpu_transparentShadow(
             surface.position + wi * EPS_ZERO, wi, dist - 1e-4f, model, occluded,
@@ -1720,6 +1793,8 @@ __device__ __forceinline__ float3 gpu_shadeAreaLights(
                        * shadowTint;
         sumContrib += throughput * contrib / float(K);
     }
+    // PROBE: publish the segment length at the segment head.
+    if (g_neeProbeMode && probeCnt > 0) g_neeProbeQ[probeBase].segLen = probeCnt;
     // Clamp the SUMMED contribution once (per-sample clamping would
     // under-count bright sources K times as often)
     float lum = dot(sumContrib, make_float3(0.299f, 0.587f, 0.114f));

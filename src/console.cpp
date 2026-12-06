@@ -446,6 +446,13 @@ void Console::run() {
                 // NEE samples per rough hit (RENDER_NEE_K, default 4; lower = faster preview)
                 if (const char* nk = std::getenv("RENDER_NEE_K"))
                     setNeeK(std::max(1, (int)std::strtof(nk, nullptr)));
+                // TEMPORARY PROBE: queue NEE shadow rays (wavefront only).
+                if (const char* np = std::getenv("RENDER_NEE_PROBE")) {
+                    gpuArgs.neeProbe = std::max(0, std::atoi(np));
+                    if (gpuArgs.neeProbe)
+                        std::cout << "NEE probe mode " << gpuArgs.neeProbe
+                                  << " (measurement only: no transparency/MIS)" << std::endl;
+                }
                 // Foliage P0/P1: per-pixel albedo transform (RENDER_FOLIAGE_*)
                 // and coverage-aware leaf shadows (RENDER_LEAF_*), shared
                 // with the render server.

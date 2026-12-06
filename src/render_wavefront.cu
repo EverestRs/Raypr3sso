@@ -179,6 +179,95 @@ __global__ void wfMatKeyKernel(
     keys[i] = k;
 }
 
+// ---- TEMPORARY PROBE: batched NEE shadow rays (RENDER_NEE_PROBE) ----
+// The shade kernel queues one payload per NEE sample instead of tracing the
+// shadow ray inline; these kernels trace the queue (optionally sorted by
+// direction) and fold visibility back into the pixel split. Transparency is
+// intentionally not handled — this is a timing probe.
+__global__ void wfNeeKeyKernel(
+    const NeeProbePayload* q,
+    int                    count,
+    unsigned int*          keys,
+    int*                   order)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    keys[i] = wfRaySortKey(q[i].dir);
+    order[i] = i;
+}
+
+__global__ void wfNeeTraceKernel(
+    const NeeProbePayload* q,
+    const int*             order,   // nullptr = keep queue order
+    int                    count,
+    GPUModelData           model,
+    unsigned char*         vis,
+    unsigned long long*    stats,   // [0]=rays [1]=blocked [2]=non-opaque hits
+    int                    transparent,  // 1 = full gpu_transparentShadow
+    float                  angularPixel,
+    GPURenderArgs          args)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int idx = order ? order[i] : i;
+    const NeeProbePayload& p = q[idx];
+    if (p.maxDist < 0.0f) { vis[idx] = 1; return; }   // reserved slot, no ray
+    if (transparent) {
+        // Faithful cost model of the real refactor's requeued pass: the
+        // complete transparent-shadow test (hit info + dielectric/cutout
+        // segments), just batched instead of inline.
+        bool occ = false;
+        gpu_transparentShadow(p.org, p.dir, p.maxDist, model, occ, angularPixel,
+                              args.useMipmaps, args.anisoMax, args.lodScale);
+        vis[idx] = occ ? 0 : 1;
+        return;
+    }
+    const HitRecord h = traceRay(Ray(p.org, p.dir), model);
+    int blocked = 0;
+    int anyHit = 0;
+    if (h.hasHit() && h.t > 0.0f && h.t < p.maxDist - 1e-4f) {
+        // Same provably-opaque fast path as gpu_transparentShadow; anything
+        // else (cutout / dielectric) is treated as visible by this probe.
+        const int mid = model.materialIds[h.faceIdx];
+        blocked = (model.materials.shadowOpaque && mid >= 0 &&
+                   mid < model.materials.numMaterials &&
+                   model.materials.shadowOpaque[mid]) ? 1 : 0;
+        anyHit = 1;
+    }
+    vis[idx] = blocked ? 0 : 1;
+    if (stats) {
+        atomicAdd(&stats[0], 1ULL);
+        if (blocked) atomicAdd(&stats[1], 1ULL);
+        else if (anyHit) atomicAdd(&stats[2], 1ULL);
+    }
+}
+
+__global__ void wfNeeResolveKernel(
+    const NeeProbePayload* q,
+    const unsigned char*   vis,
+    int                    count,
+    GPURenderArgs          args)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const NeeProbePayload& head = q[i];
+    if (head.segBase != i) return;          // only the segment head resolves
+    float3 sum = make_float3(0.0f, 0.0f, 0.0f);
+    for (int j = 0; j < head.segLen; ++j) {
+        if (vis[i + j]) sum += q[i + j].c;
+    }
+    float lum = dot(sum, make_float3(0.299f, 0.587f, 0.114f));
+    const float cl = head.clampVal;
+    if (lum > cl) sum = sum * ((cl + (lum - cl) * 0.35f) / lum);
+    sum = sum * ((head.depth > 0) ? args.indirectScale : 1.0f);
+    if (head.depth == 0)
+        gpu_decomposeLobe(head.baseColor, sum,
+                          head.split->radiance_Dd, head.split->radiance_Ds);
+    else
+        gpu_decomposeLobe(head.baseColor, sum,
+                          head.split->radiance_Id, head.split->radiance_Is);
+}
+
 // ---- wfShadeKernel: one bounce per live path (shared shading body) ----
 // __launch_bounds__(256, 3) caps the register budget at 85: without it nvcc
 // takes the full 255/thread, which allows only one 256-thread block per SM
@@ -423,6 +512,50 @@ struct WavefrontBuffers {
     unsigned int* pinnedProgress = nullptr;
     int* pinnedCount = nullptr;
     cudaStream_t progStream = nullptr;
+    // ---- TEMPORARY PROBE (RENDER_NEE_PROBE) buffers, allocated on demand ----
+    NeeProbePayload* neeQ = nullptr;
+    int* neeCount = nullptr;
+    unsigned char* neeVis = nullptr;
+    unsigned int* neeKeys[2] = {nullptr, nullptr};
+    int* neeOrder[2] = {nullptr, nullptr};
+    void* neeTemp = nullptr;
+    size_t neeTempBytes = 0;
+    unsigned long long* neeStats = nullptr;
+    int* pinnedNeeCount = nullptr;
+    size_t neeCapacityRays = 0;
+
+    void releaseNee() {
+        cudaFree(neeQ); cudaFree(neeCount); cudaFree(neeVis);
+        cudaFree(neeKeys[0]); cudaFree(neeKeys[1]);
+        cudaFree(neeOrder[0]); cudaFree(neeOrder[1]);
+        cudaFree(neeTemp); cudaFree(neeStats);
+        if (pinnedNeeCount) cudaFreeHost(pinnedNeeCount);
+        neeQ = nullptr; neeCount = nullptr; neeVis = nullptr;
+        neeKeys[0] = neeKeys[1] = nullptr;
+        neeOrder[0] = neeOrder[1] = nullptr;
+        neeTemp = nullptr; neeTempBytes = 0; neeStats = nullptr;
+        pinnedNeeCount = nullptr; neeCapacityRays = 0;
+    }
+
+    void ensureNee(size_t rays) {
+        if (neeCapacityRays >= rays) return;
+        releaseNee();
+        cudaMalloc(&neeQ, rays * sizeof(NeeProbePayload));
+        cudaMalloc(&neeCount, sizeof(int));
+        cudaMalloc(&neeVis, rays);
+        cudaMalloc(&neeKeys[0], rays * sizeof(unsigned int));
+        cudaMalloc(&neeKeys[1], rays * sizeof(unsigned int));
+        cudaMalloc(&neeOrder[0], rays * sizeof(int));
+        cudaMalloc(&neeOrder[1], rays * sizeof(int));
+        cudaMalloc(&neeStats, 4 * sizeof(unsigned long long));
+        size_t sortBytes = 0;
+        cub::DeviceRadixSort::SortPairs(nullptr, sortBytes, neeKeys[0], neeKeys[1],
+                                        neeOrder[0], neeOrder[1], (int)rays);
+        neeTempBytes = sortBytes;
+        cudaMalloc(&neeTemp, neeTempBytes);
+        cudaHostAlloc(&pinnedNeeCount, sizeof(int), cudaHostAllocMapped);
+        neeCapacityRays = rays;
+    }
 
     void ensure(int pixelCount) {
         if (capacity >= pixelCount) return;
@@ -487,6 +620,7 @@ struct WavefrontBuffers {
     }
 
     void release() {
+        releaseNee();
         cudaFree(states); cudaFree(sampleSplit); cudaFree(accum); cudaFree(hits);
         cudaFree(liveIdx[0]); cudaFree(liveIdx[1]); cudaFree(flags);
         cudaFree(keys[0]); cudaFree(keys[1]); cudaFree(liveCount);
@@ -626,6 +760,51 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
     *pinnedProgress = 0;
     int*& pinnedCount = buffers.pinnedCount;
 
+    // ---- TEMPORARY PROBE (RENDER_NEE_PROBE): queue NEE shadow rays ----
+    const int probeMode = args.neeProbe;
+    // Per-stage attribution (probe only): record event pairs, read them back
+    // at the per-bounce sync the compaction already performs.
+    enum { PS_SORTRAY, PS_TRACE, PS_SORTMAT, PS_SHADE, PS_NEESORT, PS_NEETRACE,
+           PS_NEERES, PS_COMPACT, PS_N };
+    cudaEvent_t pEv[PS_N][2];
+    double pStage[PS_N] = {0};
+    if (probeMode) {
+        for (int i = 0; i < PS_N; ++i) {
+            cudaEventCreate(&pEv[i][0]);
+            cudaEventCreate(&pEv[i][1]);
+        }
+    }
+    NeeProbePayload* d_neeQ = nullptr;
+    int* d_neeCount = nullptr;
+    unsigned char* d_neeVis = nullptr;
+    int* d_neeOrder[2] = {nullptr, nullptr};
+    unsigned int* d_neeKeys[2] = {nullptr, nullptr};
+    void* d_neeTemp = nullptr;
+    size_t neeTempBytes = 0;
+    unsigned long long* d_neeStats = nullptr;
+    int* h_neeCount = nullptr;
+    unsigned long long neeRayTotal = 0;
+    const float neeAngularPixel =
+        2.0f * tanf(args.camera.fov * 0.5f * 0.01745329252f) / float(args.height);
+    if (probeMode) {
+        const int maxK = args.neeK > 8 ? 8 : (args.neeK < 1 ? 1 : args.neeK);
+        buffers.ensureNee((size_t)pixelCount * (size_t)maxK);
+        d_neeQ = buffers.neeQ; d_neeCount = buffers.neeCount;
+        d_neeVis = buffers.neeVis; d_neeTemp = buffers.neeTemp;
+        neeTempBytes = buffers.neeTempBytes; h_neeCount = buffers.pinnedNeeCount;
+        d_neeOrder[0] = buffers.neeOrder[0]; d_neeOrder[1] = buffers.neeOrder[1];
+        d_neeKeys[0] = buffers.neeKeys[0]; d_neeKeys[1] = buffers.neeKeys[1];
+        d_neeStats = buffers.neeStats;
+        cudaMemset(d_neeStats, 0, 4 * sizeof(unsigned long long));
+        cudaMemcpyToSymbol(g_neeProbeQ, &d_neeQ, sizeof(d_neeQ));
+        cudaMemcpyToSymbol(g_neeProbeCount, &d_neeCount, sizeof(d_neeCount));
+        cudaMemcpyToSymbol(g_neeProbeMode, &probeMode, sizeof(probeMode));
+        fprintf(stderr, "  NEE probe: mode=%d (maxK=%d, queue=%.0f MB)\n",
+                probeMode, maxK,
+                double(pixelCount) * maxK * sizeof(NeeProbePayload) / 1048576.0);
+        fflush(stderr);
+    }
+
     cudaGetLastError();
     const int threads = 256;
     const int pxBlocks = (pixelCount + threads - 1) / threads;
@@ -665,6 +844,7 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
             const int blocks = (count + threads - 1) / threads;
 
             // 光线重排序: sort live rays by direction before tracing
+            if (probeMode) cudaEventRecord(pEv[PS_SORTRAY][0]);
             if (args.wfSortRays) {
                 wfRayKeyKernel<<<blocks, threads>>>(d_liveIdx[cur], count, d_states, d_keys[0]);
                 cub::DeviceRadixSort::SortPairs(d_cubTemp, cubTempBytes,
@@ -672,9 +852,13 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
                                                 d_liveIdx[cur], d_liveIdx[cur ^ 1], count);
                 cur ^= 1;
             }
+            if (probeMode) cudaEventRecord(pEv[PS_SORTRAY][1]);
             // intersect
+            if (probeMode) cudaEventRecord(pEv[PS_TRACE][0]);
             wfTraceKernel<<<blocks, threads>>>(d_liveIdx[cur], count, d_states, d_hits, model);
+            if (probeMode) cudaEventRecord(pEv[PS_TRACE][1]);
             // 按材质分批: group hits by material before shading
+            if (probeMode) cudaEventRecord(pEv[PS_SORTMAT][0]);
             if (args.wfMatBatch) {
                 wfMatKeyKernel<<<blocks, threads>>>(d_liveIdx[cur], count, d_hits, model, d_keys[0]);
                 cub::DeviceRadixSort::SortPairs(d_cubTemp, cubTempBytes,
@@ -682,15 +866,77 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
                                                 d_liveIdx[cur], d_liveIdx[cur ^ 1], count);
                 cur ^= 1;
             }
+            if (probeMode) cudaEventRecord(pEv[PS_SORTMAT][1]);
             // shade one bounce
+            if (probeMode) cudaEventRecord(pEv[PS_SHADE][0]);
+            if (probeMode) cudaMemsetAsync(d_neeCount, 0, sizeof(int));
             wfShadeKernel<<<blocks, threads>>>(d_liveIdx[cur], count, d_states, d_sampleSplit,
                                                d_hits, model, skyTex, args, d_flags);
+            if (probeMode) cudaEventRecord(pEv[PS_SHADE][1]);
+            // TEMPORARY PROBE: trace the queued NEE shadow rays in batch,
+            // then fold visibility back into the pixel splits.
+            if (probeMode) {
+                cudaMemcpyAsync(h_neeCount, d_neeCount, sizeof(int),
+                                cudaMemcpyDeviceToHost);
+                cudaStreamSynchronize(0);
+                const int nRays = *h_neeCount;
+                neeRayTotal += (unsigned long long)nRays;
+                if (nRays > 0) {
+                    const int nb = (nRays + threads - 1) / threads;
+                    cudaEventRecord(pEv[PS_NEESORT][0]);
+                    if (probeMode == 2) {
+                        wfNeeKeyKernel<<<nb, threads>>>(d_neeQ, nRays,
+                                                        d_neeKeys[0], d_neeOrder[0]);
+                        cub::DeviceRadixSort::SortPairs(d_neeTemp, neeTempBytes,
+                                                        d_neeKeys[0], d_neeKeys[1],
+                                                        d_neeOrder[0], d_neeOrder[1], nRays);
+                    }
+                    cudaEventRecord(pEv[PS_NEESORT][1]);
+                    cudaEventRecord(pEv[PS_NEETRACE][0]);
+                    if (probeMode == 4) {
+                        // skip the traversal: every ray visible (shade cost only)
+                        cudaMemsetAsync(d_neeVis, 1, (size_t)nRays);
+                    } else if (probeMode == 2) {
+                        wfNeeTraceKernel<<<nb, threads>>>(d_neeQ, d_neeOrder[1], nRays,
+                                                          model, d_neeVis, nullptr, 0,
+                                                          neeAngularPixel, args);
+                    } else {
+                        wfNeeTraceKernel<<<nb, threads>>>(d_neeQ, nullptr, nRays,
+                                                          model, d_neeVis,
+                                                          probeMode == 3 ? d_neeStats : nullptr,
+                                                          probeMode == 5 ? 1 : 0,
+                                                          neeAngularPixel, args);
+                    }
+                    cudaEventRecord(pEv[PS_NEETRACE][1]);
+                    cudaEventRecord(pEv[PS_NEERES][0]);
+                    wfNeeResolveKernel<<<nb, threads>>>(d_neeQ, d_neeVis, nRays, args);
+                    cudaEventRecord(pEv[PS_NEERES][1]);
+                } else {
+                    // keep every event pair recorded so the elapsed query is valid
+                    cudaEventRecord(pEv[PS_NEESORT][0]);
+                    cudaEventRecord(pEv[PS_NEESORT][1]);
+                    cudaEventRecord(pEv[PS_NEETRACE][0]);
+                    cudaEventRecord(pEv[PS_NEETRACE][1]);
+                    cudaEventRecord(pEv[PS_NEERES][0]);
+                    cudaEventRecord(pEv[PS_NEERES][1]);
+                }
+            }
             // compact: keep survivors
+            if (probeMode) cudaEventRecord(pEv[PS_COMPACT][0]);
             cub::DeviceSelect::Flagged(d_cubTemp, cubTempBytes,
                                        d_liveIdx[cur], d_flags, d_liveIdx[cur ^ 1],
                                        d_numSelected, count);
             cudaMemcpyAsync(pinnedCount, d_numSelected, sizeof(int), cudaMemcpyDeviceToHost);
             cudaStreamSynchronize(0);
+            if (probeMode) {
+                cudaEventRecord(pEv[PS_COMPACT][1]);
+                cudaEventSynchronize(pEv[PS_COMPACT][1]);
+                for (int st = 0; st < PS_N; ++st) {
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, pEv[st][0], pEv[st][1]);
+                    pStage[st] += ms;
+                }
+            }
             count = *pinnedCount;
             cur ^= 1;
         }
@@ -717,6 +963,35 @@ void renderGPUWavefrontCancelable(GPURenderArgs args, GPUModelData model,
         }
     }
     ctx.state_->nextSample.store(startSample + completed, std::memory_order_release);
+
+    if (probeMode) {
+        const int off = 0;
+        cudaMemcpyToSymbol(g_neeProbeMode, &off, sizeof(off));
+        static const char* kStageName[PS_N] = {"sortRay","trace","sortMat","shade",
+                                               "neeSort","neeTrace","neeRes","compact"};
+        fprintf(stderr, "NEE-PROBE: mode=%d queued rays=%llu (avg %.0f/bounce-sample)\n",
+                probeMode, neeRayTotal,
+                completed > 0 ? double(neeRayTotal) / double(completed) : 0.0);
+        double sum = 0.0;
+        for (int st = 0; st < PS_N; ++st) {
+            fprintf(stderr, "  %-8s %8.2fs\n", kStageName[st], pStage[st] / 1000.0);
+            sum += pStage[st];
+        }
+        fprintf(stderr, "  %-8s %8.2fs (kernel stages)\n", "sum", sum / 1000.0);
+        if (probeMode == 3) {
+            unsigned long long st[4] = {0, 0, 0, 0};
+            cudaMemcpy(st, d_neeStats, sizeof(st), cudaMemcpyDeviceToHost);
+            fprintf(stderr, "  NEE trace stats: rays=%llu blocked=%llu (%.1f%%) "
+                            "non-opaque hits=%llu (%.2f%%)\n",
+                    st[0], st[1], st[0] ? 100.0 * double(st[1]) / double(st[0]) : 0.0,
+                    st[2], st[0] ? 100.0 * double(st[2]) / double(st[0]) : 0.0);
+        }
+        fflush(stderr);
+        for (int i = 0; i < PS_N; ++i) {
+            cudaEventDestroy(pEv[i][0]);
+            cudaEventDestroy(pEv[i][1]);
+        }
+    }
 
     // =============== finalize ===============
     wfFinalizeKernel<<<pxBlocks, threads>>>(d_accum, pixelCount, sppBudgetTotal,

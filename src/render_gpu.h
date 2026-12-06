@@ -92,6 +92,13 @@ struct GPURenderArgs {
     // entry; kernels only ever read the resolved args value, so a server
     // can vary K per request without touching global device state.
     int neeK = 0;
+
+    // TEMPORARY PROBE (RENDER_NEE_PROBE, wavefront only): 1 = queue NEE
+    // shadow rays and trace them in a batched kernel, 2 = same but sorted by
+    // direction, 4 = queue but skip the trace (all visible). Not a delivery
+    // path: transparency and MIS bookkeeping are omitted, so the image is
+    // intentionally different. 0 = normal inline shadow tests.
+    int neeProbe = 0;
 };
 
 // ---- GPU Model Data (forward decl) ----
