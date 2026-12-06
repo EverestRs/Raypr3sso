@@ -58,7 +58,7 @@ void Console::run() {
                       << "  create model <id> ball [diffuse|rough|glass] - Single sphere test\n"
                       << "  create args <id>                         - Create render args\n"
                       << "  preset <name> <args_id>                  - Bistro camera preset\n"
-                      << "    Presets: interior, interior_quick, daylight, exterior, counter, wide, front, ball\n"
+                      << "    Presets: interior, interior2, interior_quick, interior2_quick, interior_probe, interior2_probe, daylight, exterior, counter, wide, front, ball\n"
                       << "    daylight/exterior/interior also install their calibrated rig env values\n"
                       << "  setenv KEY [VALUE]                       - Set env var at runtime (A/B without reload)\n"
                       << "  render <model_id> <args_id> [cpu|gpu] [spp] - Render scene\n"

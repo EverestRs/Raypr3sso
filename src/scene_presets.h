@@ -115,33 +115,48 @@ inline const char* const kInteriorRig[] = {
     // the contrast is real, not grain): our p10/p90 0.156/0.557 ->
     // 0.124/0.574 vs official 0.124/0.574, median held at 0.330.
     // 16-pt monotone cubic fitted on the delivered 4096-spp composite
-    // (interior_composite_fit.py --fit, 2026-12-06): pre-curve p50/p75/p90
-    // 0.342/0.483/0.567 -> 0.332/0.494/0.576 (official sigma-1.2 denoised
-    // 0.332/0.494/0.576).
-    "RENDER_CURVE=0.061,0.034 0.081,0.049 0.103,0.066 0.135,0.094 "
-    "0.163,0.126 0.193,0.160 0.224,0.196 0.281,0.267 0.342,0.332 "
-    "0.397,0.406 0.483,0.494 0.529,0.536 0.567,0.576 0.610,0.622 "
-    "0.705,0.742 0.914,0.933",
+    // (interior_composite_fit.py --fit, 2026-12-06; re-fitted after the
+    // glass sheen-mode-2 re-render): pre-curve p50/p75/p90 0.346/0.491/0.575
+    // -> 0.332/0.494/0.576 (official sigma-1.2 denoised 0.332/0.494/0.576),
+    // R/B 1.355 vs official 1.356.
+    "RENDER_CURVE=0.057,0.034 0.079,0.049 0.102,0.066 0.135,0.094 "
+    "0.164,0.126 0.194,0.160 0.226,0.196 0.285,0.267 0.346,0.332 "
+    "0.406,0.407 0.491,0.494 0.536,0.536 0.575,0.576 0.622,0.622 "
+    "0.740,0.742 0.919,0.933",
     "RENDER_TONEMAP=aces",
     "RENDER_OIDN=1",
-    // Thin-glass alpha blend (2026-12-06, README 13.24 addendum): the plates
-    // render the authored-alpha glass as near-invisible transmission plus a
-    // faint white sheen, not as Fresnel mirrors of the dark room.
+    // Thin-glass calibration (2026-12-06, README 13.24 addendum): the plates
+    // render the authored-alpha glass as near-invisible transmission plus
+    // crisp lamp sparkles and white rims (Falcor-faithful opacity blend,
+    // sheen mode 2), not as Fresnel mirrors of the dark room.
     "RENDER_GLASS_THIN=1",
-    "RENDER_GLASS_ENV=0.25",
+    "RENDER_GLASS_ENV=0.5",
+    "RENDER_GLASS_SHEEN_MODE=2",
+    // Per-crossing transmission 0.953 reproduces the official alpha
+    // (1 - 0.0613 = 0.9387) against our 0.985 pass-through.
+    "RENDER_GLASS_TRANSMISSION=0.953",
+    // Jar contents: matte (the authored 0.737 gloss map reads glossy in
+    // ours) and 0.85 albedo — the plates' jar interiors are deep roasted
+    // brown where ours rendered pale tan under the same lamps.
+    "RENDER_JAR_ROUGH=1.0",
+    "RENDER_JAR_ALBEDO=0.85",
     // Uniform specular environment for metals (reference-style IBL): the
     // enclosed room's traced reflections leave the Brushed_Metal counter and
     // bar taps ~3x darker than the plates. Metals only, weight damped for
     // smooth mirrors (0.65 + 0.35*rough) inside the kernel.
-    "RENDER_SPEC_IBL=0.20",
+    "RENDER_SPEC_IBL=0.35",
+    // Push normal-map sampling 2.5 mips down: at 1:1 the plates show wall
+    // stucco/wood micro-relief that our base LOD filtered away.
+    "RENDER_NORMAL_LOD_BIAS=2.5",
     nullptr,
 };
 
 // Plate-2 look: same interior rig, but its own display curve quantile-matched
-// against official_bistro_interior2.png on the final composite (2026-12-06:
-// pre-curve p50/p75/p90 0.368/0.636/0.850 -> 0.382/0.673/0.920, official
-// 0.382/0.673/0.920). Plate 1 keeps the kInteriorRig curve, which would
-// leave plate 2's midtones ~7% dark.
+// against official_bistro_interior2.png on the final composite (2026-12-06,
+// re-fitted after the glass sheen-mode-2 re-render: pre-curve p50/p75/p90
+// 0.377/0.651/0.855 -> 0.382/0.674/0.920, official 0.382/0.673/0.920,
+// R/B 1.224 vs official 1.207). Plate 1 keeps the kInteriorRig curve, which
+// would leave plate 2's midtones ~7% dark.
 inline const char* const kInterior2Rig[] = {
     "RENDER_SUN_INT=0",
     "RENDER_FIXTURE_GAIN=1.0",
@@ -154,15 +169,20 @@ inline const char* const kInterior2Rig[] = {
     // shared 0.25 strength; 1.0 lands global R/B 1.244->1.231 (official
     // 1.207) and sat 0.240->0.233 (0.228) with identical tone percentiles.
     "RENDER_WB_STRENGTH=1.0",
-    "RENDER_CURVE=0.022,0.005 0.036,0.014 0.056,0.027 0.105,0.075 "
-    "0.149,0.128 0.187,0.173 0.226,0.213 0.285,0.288 0.372,0.382 "
-    "0.459,0.490 0.617,0.673 0.751,0.831 0.845,0.920 0.917,0.967 "
+    "RENDER_CURVE=0.021,0.005 0.035,0.014 0.055,0.027 0.100,0.075 "
+    "0.147,0.128 0.189,0.173 0.229,0.213 0.288,0.288 0.377,0.382 "
+    "0.476,0.490 0.651,0.673 0.779,0.831 0.855,0.920 0.919,0.967 "
     "1.000,1.000",
     "RENDER_TONEMAP=aces",
     "RENDER_OIDN=1",
     "RENDER_GLASS_THIN=1",
-    "RENDER_GLASS_ENV=0.25",
-    "RENDER_SPEC_IBL=0.20",
+    "RENDER_GLASS_ENV=0.5",
+    "RENDER_GLASS_SHEEN_MODE=2",
+    "RENDER_GLASS_TRANSMISSION=0.953",
+    "RENDER_JAR_ROUGH=1.0",
+    "RENDER_JAR_ALBEDO=0.85",
+    "RENDER_SPEC_IBL=0.35",
+    "RENDER_NORMAL_LOD_BIAS=2.5",
     nullptr,
 };
 
@@ -568,6 +588,26 @@ inline bool findScenePreset(const std::string& name, ScenePreset& out) {
         out.skyFile  = "null";
         out.note     = "interior plate-2 look @ 320 spp";
         out.rigEnv   = kInterior2Rig;
+        return true;
+    }
+    if (name == "interior_probe" || name == "interior2_probe") {
+        // Look-dev probes: same cameras/rigs as the delivery presets at
+        // 640x354 @ 64 spp (A/B glass/metal/lighting variants without
+        // paying the native-resolution cost).
+        const bool plate2 = name == "interior2_probe";
+        out.camera.position  = plate2 ? float3(7.432833f, 3.412304f, -4.649867f)
+                                      : float3(-1.196851f, 3.076539f, -1.721735f);
+        out.camera.direction = plate2 ? float3(0.983208f, -0.179105f, -0.034984f)
+                                      : float3(0.996093f, -0.087114f, -0.014512f);
+        out.camera.up        = float3(0.104761f, 0.99449f, -0.00377383f);
+        out.camera.fov       = plate2 ? 37.7849f : 37.8244f;
+        out.spp = 64; out.width = 640; out.height = 354;
+        out.exposure = 0.85f;
+        out.modelFbx = "BistroInterior_Wine.fbx";
+        out.skyFile  = "null";
+        out.note     = plate2 ? "interior plate-2 A/B probe @ 640x354"
+                              : "interior plate-1 A/B probe @ 640x354";
+        out.rigEnv   = plate2 ? kInterior2Rig : kInteriorRig;
         return true;
     }
     if (name == "daylight") {
