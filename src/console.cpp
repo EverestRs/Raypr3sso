@@ -61,7 +61,8 @@ void Console::run() {
                       << "    Presets: interior, interior_quick, daylight, exterior, counter, wide, front, ball\n"
                       << "    daylight/exterior/interior also install their calibrated rig env values\n"
                       << "  setenv KEY [VALUE]                       - Set env var at runtime (A/B without reload)\n"
-                      << "  render <model_id> <args_id> [cpu|gpu]   - Render scene\n"
+                      << "  render <model_id> <args_id> [cpu|gpu] [spp] - Render scene\n"
+                      << "  repost <args_id> <composite.f32> <w> <h> <out.png> - Re-grade a dumped composite\n"
                       << "  list models|args                        - List created objects\n"
                       << "  view model|args <id>                    - Show details\n"
                       << "  findgeom <model_id>                     - Test ray hits from various positions\n"
@@ -187,6 +188,11 @@ void Console::run() {
         } else if (cmd == "render") {
             std::string modelId, argsId, backend = "cpu";
             iss >> modelId >> argsId >> backend;
+            // Optional trailing spp override: `render m a gpu 1024`.
+            // Lets one loaded session probe the spp-dependent denoiser
+            // output (drift calibration) without editing presets.
+            int sppOverride = 0;
+            iss >> sppOverride;
 
             auto mit = models.find(modelId);
             if (mit == models.end()) {
@@ -200,7 +206,8 @@ void Console::run() {
             }
 
             const Model& model = *mit->second;
-            const RenderArgs& args = ait->second;
+            RenderArgs args = ait->second;
+            if (sppOverride > 0) args.spp = sppOverride;
 
             std::cout << "Rendering '" << modelId << "' on " << backend
                       << " with " << args.spp << " spp...\n";
@@ -574,6 +581,14 @@ void Console::run() {
             // Bistro interior: Reinhard tonemap + moderate exposure + saturation boost.
             // Reinhard compresses HDR to [0,1); saturation boost compensates desaturation.
             photo.exposure = args.exposure;
+            // RENDER_EXPOSURE=<f>: post-process exposure override for offline
+            // tone calibration sweeps (same spirit as the RENDER_SPP backdoor;
+            // the args' exposure stays untouched so preset output paths are
+            // unaffected).
+            if (const char* e = std::getenv("RENDER_EXPOSURE")) {
+                float v = std::strtof(e, nullptr);
+                if (v > 0.0f) photo.exposure = v;
+            }
 
             // RENDER_DUMPAOV=1: dump raw AOVs + variance + G-buffer (binary,
             // little-endian) before post-processing, for offline denoiser
@@ -718,8 +733,12 @@ void Console::run() {
                 std::cout << "Denoised AOV dump written to " << aovDir << "\n";
             }
 
-            // Ensure output directory exists
+            // Ensure output directory exists. RENDER_OUTPUT_DIR lets parallel
+            // calibration sweeps keep their timestamped frames apart (two
+            // engines launched in the same second overwrite each other).
             std::string outDir = args.outputPath;
+            if (const char* od = std::getenv("RENDER_OUTPUT_DIR"))
+                if (od[0]) outDir = od;
             mkdir(outDir.c_str(), 0755);
             // Timestamped filename: render_YYYYMMDD_HHMMSS.png (render finish time)
             std::time_t now = std::time(nullptr);
@@ -736,6 +755,46 @@ void Console::run() {
                       << "Full path: " << outDir << "/" << tsName.str() << "\n"
                       << "(from working dir: " << outDir << "/" << tsName.str() << ")\n"
                       << "Open " << outDir << "/" << tsName.str() << " to view.\n";
+
+        } else if (cmd == "repost") {
+            // repost <args_id> <composite.f32> <width> <height> <out.png>
+            // Re-runs the display chain on a dumped pre-display composite
+            // (RENDER_DUMP_COMPOSITE) so the delivery frame can be
+            // re-graded offline, without a re-render.
+            std::string argsId, inPath, outPath;
+            int w = 0, h = 0;
+            iss >> argsId >> inPath >> w >> h >> outPath;
+            auto ait = renderArgs.find(argsId);
+            if (ait == renderArgs.end() || w <= 0 || h <= 0 || outPath.empty()) {
+                std::cout << "Usage: repost <args_id> <composite.f32> <w> <h> <out.png>\n";
+                continue;
+            }
+            const size_t n = size_t(w) * h;
+            std::vector<float> buf(n * 3);
+            std::ifstream f(inPath, std::ios::binary);
+            f.read(reinterpret_cast<char*>(buf.data()),
+                   std::streamsize(buf.size() * sizeof(float)));
+            if (!f) {
+                std::cout << "Failed to read " << inPath << " (expected "
+                          << n * 3 * 4 << " bytes)\n";
+                continue;
+            }
+            Photo photo;
+            photo.allocate(w, h);
+            for (size_t i = 0; i < n; ++i)
+                photo.channels.finalColor[i] =
+                    float4(buf[i*3+0], buf[i*3+1], buf[i*3+2], 1.0f);
+            const RenderArgs& args = ait->second;
+            photo.exposure = args.exposure;
+            photo.warmTint = args.warmTint;
+            photo.saturationBoost = args.saturationBoost;
+            applyRenderGradeEnv(photo, true);
+            bool doBloom = true;
+            if (const char* bl = std::getenv("RENDER_BLOOM"))
+                doBloom = !(bl[0] == '0');
+            photo.redisplay(Photo::Full | (doBloom ? Photo::DoBloom : 0));
+            photo.save(outPath);
+            std::cout << "Repost saved: " << outPath << " (" << w << "x" << h << ")\n";
 
         } else if (cmd == "view") {
             std::string type, id;

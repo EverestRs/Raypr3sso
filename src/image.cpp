@@ -12,6 +12,7 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <sys/stat.h>
 
 // ---- Denoising constants ----
 static constexpr int FILTER_PASSES = 5;  // Steps {1,2,4,8,16} like reference
@@ -96,6 +97,11 @@ void Photo::postProcess(int shadeOptions, int spp, int denoiseQuality) {
     if (shadeOptions & DoDenoise) denoised = denoiseRadiance(sppEff, denoiseQuality);
     if (shadeOptions & DoDenoise) denoiseEmission();
     if (denoised) recompositeFinal();
+    finishDisplay(shadeOptions);
+}
+
+void Photo::redisplay(int shadeOptions) {
+    refreshRenderEnv();
     finishDisplay(shadeOptions);
 }
 
@@ -778,6 +784,30 @@ void Photo::recompositeFinal() {
         }
         channels.finalColor[i] = float4(c, 1.0f);
     }
+    // RENDER_DUMP_COMPOSITE=<dir>: dump the pre-display composite (linear
+    // RGB float32, exactly what finishDisplay consumes) so the delivery
+    // frame can be re-graded offline against the official plates with
+    // `repost` — no re-render needed for tone-curve iteration.
+    if (const char* dumpEnv = std::getenv("RENDER_DUMP_COMPOSITE")) {
+        if (dumpEnv[0]) {
+            mkdir(dumpEnv, 0755);
+            std::string base = dumpEnv;
+            std::ofstream f(base + "/composite.f32", std::ios::binary);
+            std::vector<float> buf(size * 3);
+            for (size_t i = 0; i < size; ++i) {
+                buf[i*3+0] = channels.finalColor[i].x;
+                buf[i*3+1] = channels.finalColor[i].y;
+                buf[i*3+2] = channels.finalColor[i].z;
+            }
+            f.write(reinterpret_cast<const char*>(buf.data()),
+                    std::streamsize(buf.size() * sizeof(float)));
+            std::ofstream meta(base + "/meta.txt");
+            meta << width << " " << height << " "
+                 << exposure << " " << wbStrength << " " << saturationBoost << "\n";
+            fprintf(stderr, "COMPOSITE dumped: %s (%dx%d)\n", base.c_str(), width, height);
+            fflush(stderr);
+        }
+    }
 }
 
 void Photo::finishDisplay(int shadeOptions) {
@@ -1161,12 +1191,21 @@ void Photo::bloom() {
     const int filterRadius = 2;
     const float h[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
     const float omega_bloom = 0.65f;
+    // Offline-tunable bloom (repost path re-runs this on a dumped composite,
+    // so the footprint can be swept against the plates without re-rendering).
+    // Defaults reproduce the historical 1..8 / (1/6) / Clum>=1 chain.
+    int   maxStep   = 8;
+    float bloomGain = 1.0f / 6.0f;
+    float threshold = 1.0f;
+    if (const char* e = std::getenv("RENDER_BLOOM_MAXSTEP")) maxStep = std::max(1, std::atoi(e));
+    if (const char* e = std::getenv("RENDER_BLOOM_GAIN"))   bloomGain = std::strtof(e, nullptr);
+    if (const char* e = std::getenv("RENDER_BLOOM_THRESH")) threshold = std::strtof(e, nullptr);
 
     std::vector<float3> bloomColor(size, float3(0.0f));
     for (size_t id = 0; id < size; ++id) {
         float3 c = float3(channels.finalColor[id]);
         float Clum = c.x * RGB_WEIGHT[0] + c.y * RGB_WEIGHT[1] + c.z * RGB_WEIGHT[2];
-        if (Clum < 1.0f) continue;
+        if (Clum < threshold) continue;
         float3 b = c / powf(Clum, omega_bloom);
         bloomColor[id] = float3(fmaxf(b.x - 1.0f, 0.0f),
                                 fmaxf(b.y - 1.0f, 0.0f),
@@ -1178,7 +1217,7 @@ void Photo::bloom() {
     // CRAWL up the pendant rod and into the ceiling (the rod pixels read
     // ~0.7 in the final image while every raw AOV there is black). ±15px
     // keeps the official tight halo.
-    for (int step = 1; step <= 8; step *= 2) {
+    for (int step = 1; step <= maxStep; step *= 2) {
         temp = bloomColor;
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x) {
@@ -1196,7 +1235,7 @@ void Photo::bloom() {
         // Every scale's glow accumulates into the frame
         for (size_t id = 0; id < size; ++id) {
             float3 c = float3(channels.finalColor[id]);
-            c = c + bloomColor[id] / 6.0f;
+            c = c + bloomColor[id] * bloomGain;
             channels.finalColor[id] = float4(c, 1.0f);
         }
     }

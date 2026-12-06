@@ -128,6 +128,11 @@ public:
     // 1 = quick (firefly clamp + ONE NL-means pass — transient progressive
     // preview chunks), 0 = statistics only.
     void postProcess(int shadeOptions, int spp = 320, int denoiseQuality = 2);
+    // Re-run the display chain (tonemap/bloom/gamma/despeckle) on an
+    // already-composited linear image — offline tone re-grading without
+    // re-rendering (the `repost` console command feeds it a dumped
+    // pre-display composite; see RENDER_DUMP_COMPOSITE).
+    void redisplay(int shadeOptions);
     void save(const std::string& filename);
     // Post-gamma display bytes (RGB8, same clamp as save) — lets the render
     // server encode previews with the exact pipeline save() uses.
