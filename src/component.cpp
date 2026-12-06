@@ -2,6 +2,7 @@
 #include "material.h"
 #include "geometry.h"
 #include <algorithm>
+#include <cstdio>
 
 // ---- Generator ----
 Generator::Generator(uint32_t seed)
@@ -137,8 +138,14 @@ void SkyBox::load(const std::string& hdrFile) {
     float* hdrData = stbi_loadf(hdrFile.c_str(), &width, &height, &ch, 3);
     if (!hdrData) {
         width = height = 0;
+        // Silent failures produced a sky-less A/B that took two full renders
+        // to notice (bare filenames resolved against CWD, not the model dir).
+        fprintf(stderr, "  SKY: FAILED to load '%s' — rendering without skybox\n",
+                hdrFile.c_str());
         return;
     }
+    fprintf(stderr, "  SKY: loaded '%s' %dx%d (%.1f Mtexels)\n", hdrFile.c_str(),
+            width, height, width * height / 1e6);
 
     data.resize(size_t(width) * height);
     for (int y = 0; y < height; ++y) {

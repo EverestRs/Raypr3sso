@@ -567,6 +567,17 @@ Model Model::createSphereTestScene(const std::string& type) {
 #include <assimp/material.h>
 #endif
 
+// Bare sky filenames resolve against the model folder (the documented
+// `create model <id> <folder> <fbx> <hdr>` usage), so `kloppenheim_02_...hdr`
+// finds models/Bistro_v5_2/<name>. Paths (with '/') pass through unchanged.
+static std::string resolveSkyMapPath(const std::string& model_folder,
+                                     const std::string& skyMap_name) {
+    if (skyMap_name.empty() || skyMap_name == "null" ||
+        skyMap_name.find('/') != std::string::npos)
+        return skyMap_name;
+    return model_folder + "/" + skyMap_name;
+}
+
 Model::Model(const std::string& model_folder,
              const std::string& model_name,
              const std::string& skyMap_name,
@@ -595,7 +606,7 @@ Model::Model(const std::string& model_folder,
                           << model_name << "')\n";
             }
         }
-        finalizeScene(skyMap_name);
+        finalizeScene(resolveSkyMapPath(model_folder, skyMap_name));
     }
 #endif
 }
@@ -1351,7 +1362,7 @@ Model Model::createCombined(const std::string& model_folder,
     // memory hard enough to OOM-kill the server on the combined bistro load.
     parts.clear();
     const VertexData* vdBefore = merged.m_vertexData.data();
-    merged.finalizeScene(skyMap_name);
+    merged.finalizeScene(resolveSkyMapPath(model_folder, skyMap_name));
     // Diagnostics (combined load segfaulted in packGeometry): did
     // finalizeScene reallocate the vertex pool, and do all face data
     // pointers land inside it?
