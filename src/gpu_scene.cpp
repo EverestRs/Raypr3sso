@@ -344,6 +344,43 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 	float glassIor = 1.55f;
 	if (const char* value = std::getenv("RENDER_GLASS_IOR"))
 		glassIor = glm::clamp(std::strtof(value, nullptr), 1.02f, 2.0f);
+	// RENDER_CHROME_ROUGH: override the punch-bowl chrome roughness map
+	// (Metal_Chrome1). The FBX ships a constant ~0.35 map that smears the
+	// pendant lamps across the bowl into a flat white veil; the plate's bowl
+	// mirrors the dark wall paneling. < 0 leaves the authored map intact.
+	float chromeRough = -1.0f;
+	if (const char* value = std::getenv("RENDER_CHROME_ROUGH")) {
+		const float raw = std::strtof(value, nullptr);
+		chromeRough = raw < 0.0f ? -1.0f : glm::clamp(raw, 0.0f, 1.0f);
+	}
+	int chromeMatched = 0;
+	// RENDER_WINE_ABSORB_SCALE: multiplies the pyscene extinction
+	// coefficients (wine bottles / red / white / beer). The reported-paper
+	// values are per-meter and the bottle glass reads ~4x too bright vs the
+	// near-black plate; this is the A/B lever to find the effective path
+	// length of the modelled bottle shells. 1.0 = pyscene verbatim.
+	float wineAbsorbScale = 1.0f;
+	if (const char* value = std::getenv("RENDER_WINE_ABSORB_SCALE"))
+		wineAbsorbScale = glm::clamp(std::strtof(value, nullptr), 0.05f, 20.0f);
+	// RENDER_JAR_ROUGH: override the cookie/toffee content roughness. Both
+	// materials ship the same constant 16x16 specular map (G=0.737); the
+	// A/B lever for the pale, veiled jar contents vs the official's darker
+	// matte look. < 0 leaves the authored map intact.
+	float jarRough = -1.0f;
+	if (const char* value = std::getenv("RENDER_JAR_ROUGH")) {
+		const float raw = std::strtof(value, nullptr);
+		jarRough = raw < 0.0f ? -1.0f : glm::clamp(raw, 0.0f, 1.0f);
+	}
+	// RENDER_JAR_ALBEDO: scale the cookie/toffee content albedo. The plates'
+	// jar contents read ~25% darker (deep roasted brown) than our render
+	// under the same glass and lamps; A/B lever for the content tint.
+	float jarAlbedo = -1.0f;
+	if (const char* value = std::getenv("RENDER_JAR_ALBEDO")) {
+		const float raw = std::strtof(value, nullptr);
+		jarAlbedo = raw < 0.0f ? -1.0f : glm::clamp(raw, 0.0f, 2.0f);
+	}
+	int jarMatched = 0;
+	int jarAlbedoMatched = 0;
 
 	for (size_t i = 0; i < modelMaterials.size(); ++i) {
 		const std::string& name = modelMaterials[i].name;
@@ -469,10 +506,31 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 				++wineIorMatched;
 			}
 			if (hasSig) {
-				materials.absorptionSig[i] = sig;
+				materials.absorptionSig[i] = sig * wineAbsorbScale;
 				materials.hasAbsorption[i] = 1;
 				++wineSigMatched;
 			}
+		}
+
+		if (chromeRough >= 0.0f && normalized == "metalchrome1") {
+			// Unbind the constant FBX roughness map so the scalar takes effect
+			// (same pattern as the wineFidelity glass overrides).
+			materials.roughnessTexIds[i] = -1;
+			materials.roughnessFactors[i] = chromeRough;
+			++chromeMatched;
+		}
+
+		if (jarRough >= 0.0f &&
+			(normalized == "cookiejarcookies" || normalized == "toffeejartoffee")) {
+			materials.roughnessTexIds[i] = -1;
+			materials.roughnessFactors[i] = jarRough;
+			++jarMatched;
+		}
+
+		if (jarAlbedo >= 0.0f &&
+			(normalized == "cookiejarcookies" || normalized == "toffeejartoffee")) {
+			materials.baseColorFactors[i] *= jarAlbedo;
+			++jarAlbedoMatched;
 		}
 
 		if (glassOpacity >= 0.0f && normalized.find("glass") != std::string::npos) {
@@ -524,8 +582,17 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 		fprintf(stderr, "  foliage flagged: %d materials (per-pixel albedo in kernel)\n",
 				foliageMatched);
 	if (wineFidelity)
-		fprintf(stderr, "  wine fidelity: %d ior (glass %.2f), %d absorption materials\n",
-				wineIorMatched, glassIor, wineSigMatched);
+		fprintf(stderr, "  wine fidelity: %d ior (glass %.2f), %d absorption materials (x%.2f)\n",
+				wineIorMatched, glassIor, wineSigMatched, wineAbsorbScale);
+	if (chromeMatched > 0)
+		fprintf(stderr, "  chrome roughness override: %d materials <- %.3f\n",
+				chromeMatched, chromeRough);
+	if (jarMatched > 0)
+		fprintf(stderr, "  jar content roughness override: %d materials <- %.3f\n",
+				jarMatched, jarRough);
+	if (jarAlbedoMatched > 0)
+		fprintf(stderr, "  jar content albedo scale: %d materials <- %.3f\n",
+				jarAlbedoMatched, jarAlbedo);
 }
 
 std::vector<int> GPUScene::classifyOpaqueMaterials(const MaterialData& materials,
