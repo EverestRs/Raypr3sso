@@ -62,7 +62,7 @@ URL="http://127.0.0.1:$WEB/threejs/index.html?remote=http://127.0.0.1:$PORT&mode
 echo ""
 echo "  演示地址: $URL"
 echo "  提示: 场景首次加载约 1 分钟（3.9M 面），页面会显示加载状态；"
-echo "        拖动环视 · 滚轮进出建筑 · 停手后自动渐进精修。"
+echo "        左键拖动 视角 · WASD 移动 · Q/E 升降 · 滚轮 变焦 · 停手自动精修。"
 echo "  服务端日志: $LOG"
 echo ""
 command -v xdg-open >/dev/null 2>&1 && xdg-open "$URL" >/dev/null 2>&1 || true

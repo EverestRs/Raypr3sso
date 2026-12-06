@@ -131,6 +131,11 @@ class Cdp:
         self.cmd("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y,
                  deltaX=0, deltaY=dy)
 
+    def key_event(self, typ, code, key, vk):
+        """typ: keyDown | keyUp. code: 'KeyW'. key: 'w'. vk: virtual key code."""
+        self.cmd("Input.dispatchKeyEvent", type=typ, code=code, key=key,
+                 windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk)
+
 
 def main():
     profile = os.path.join(OUT, "profile")

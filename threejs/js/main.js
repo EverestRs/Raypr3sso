@@ -84,7 +84,7 @@
     }
 
 
-    /* ---------- 相机 + 轨道 ---------- */
+    /* ---------- 相机 ---------- */
     const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.3, 200);
     camera.position.set(7.6, 6.4, 11.8);
     // 调试：URL ?cam=x,y,z 可覆盖初始机位
@@ -93,30 +93,29 @@
       const v = camParam.split(',').map(Number);
       if (v.length === 3 && v.every(Number.isFinite)) camera.position.set(v[0], v[1], v[2]);
     }
-    const controls = new THREE.OrbitControls(camera, renderer.domElement);
-    controls.target.set(0, 0.85, 0);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.07;
-    controls.rotateSpeed = 0.75;
-    controls.zoomSpeed = 0.9;
-    controls.panSpeed = 0.6;
-    controls.screenSpacePanning = true;
-    controls.minDistance = 4.2;
-    controls.maxDistance = 28;
-    controls.minPolarAngle = 0.12;
-    controls.maxPolarAngle = 1.46;
-    if (remoteMode) {
-      // 远程模式放宽距离钳制：minDistance 4.2 会把 session-ready 同步的
-      // targetDist=4 机位沿视线推出 0.2m（实测把 Bistro 内景标定机位推进
-      // 墙体 → 全黑）；maxDistance 28 也限制不了从室内穿窗走到街面的行程。
-      controls.minDistance = 0.1;
-      controls.maxDistance = 80;
+    // 本地演示（非远程）保留 OrbitControls；远程浏览用第一人称控制
+    // （键盘位置 / 鼠标视角 / 滚轮 FOV），两套互不影响。
+    let controls = null;
+    if (!remoteMode) {
+      controls = new THREE.OrbitControls(camera, renderer.domElement);
+      controls.target.set(0, 0.85, 0);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.07;
+      controls.rotateSpeed = 0.75;
+      controls.zoomSpeed = 0.9;
+      controls.panSpeed = 0.6;
+      controls.screenSpacePanning = true;
+      controls.minDistance = 4.2;
+      controls.maxDistance = 28;
+      controls.minPolarAngle = 0.12;
+      controls.maxPolarAngle = 1.46;
     }
     const homeTarget = new THREE.Vector3(0, 0.85, 0);
     const targetClamp = new THREE.Vector3();
 
     /* ---------- 远程渲染控制 ---------- */
-    const remote = remoteMode ? createRemoteClient(remoteBase, camera, controls) : null;
+    const remote = remoteMode
+      ? createRemoteClient(remoteBase, camera, renderer) : null;
 
     if (!remoteMode) {
     /* ---------- 全局光照 ---------- */
@@ -155,7 +154,8 @@
       requestAnimationFrame(loop);
       const dt = Math.min(clock.getDelta(), 0.05);
       const t = clock.elapsedTime;
-      controls.update();
+      if (controls) controls.update();
+      if (remote) remote.tick(dt);
       if (!remoteMode) {
         // 目标点限制在底座中心附近
         targetClamp.copy(controls.target).sub(homeTarget);
@@ -178,7 +178,7 @@
     });
   };
 
-  function createRemoteClient(baseUrl, camera, controls) {
+  function createRemoteClient(baseUrl, camera, renderer) {
     const base = baseUrl.replace(/\/$/, '');
     const params = new URLSearchParams(location.search);
     // 展示默认：合并内外景（?model= 可切 bistro-interior / sphere-test），
@@ -188,20 +188,71 @@
     // 通过页面 URL ?token= 传入，附加到所有 HTTP/WS/图片请求。
     // 展示缺省 devtoken（demo.sh 的默认值）。
     const token = params.get('token') || 'devtoken';
-    const dragMs = Math.max(60, parseInt(params.get('dragMs') || '120', 10) || 120);
+    // ---- 第一人称控制（远程浏览）----
+    // 键盘控制位置（WASD 水平 / Q 降 E 升 / Shift 加速），左键拖动控制
+    // 视角（yaw/pitch），滚轮控制 FOV 变焦。相机不再围绕轨道 target 旋转。
+    const look = {
+      enabled: true,
+      yaw: 0,
+      pitch: 0,
+      speed: 3.0,          // m/s（Shift ×2.5）
+      keys: new Set(),
+    };
+    const PITCH_LIMIT = 1.48;            // ±85°
+    const FOV_MIN = 20, FOV_MAX = 90;    // 与 FOV 滑条范围 (20..100) 对齐
+    const LOOK_SENS = 0.0035;            // rad / px
+    function applyLook() {
+      camera.rotation.set(look.pitch, look.yaw, 0, 'YXZ');
+      camera.updateMatrixWorld();
+      dbg.lookState = [Number(look.yaw.toFixed(4)), Number(look.pitch.toFixed(4))];
+    }
+    function syncLookFromDirection(dir) {
+      const d = dir.clone().normalize();
+      look.pitch = Math.asin(Math.max(-1, Math.min(1, d.y)));
+      look.yaw = Math.atan2(-d.x, -d.z);
+      applyLook();
+    }
+    // &warp=0 关闭本地重投影（回到旧的模糊帧回退；同时省掉深度下载）。
+    const warpEnabled = params.get('warp') !== '0';
+    // 远程源帧节奏：本地重投影负责每帧跟手，所以不必 10-15Hz 地取消
+    // 在跑渲染（120ms 时每个 8spp 块只跑得到 ~2 个 sample，源帧全是
+    // 萤火虫）。默认 300ms 让每个拖动源帧拿到 ~4-8 个 sample。
+    const dragMs = Math.max(60, parseInt(params.get('dragMs') || '300', 10) || 300);
     const idleMs = Math.max(150, parseInt(params.get('idleMs') || '400', 10) || 400);
     // 设计 17 的两档画质：拖动预览低分辨率低 spp 快照，停止后渐进精修。
     // 拖动档 8spp：2spp 在昏暗场景（合并内外景的室内）几乎全黑，8spp 在
     // 320×180 下仍然即时。IDLE 档走渐进链（progressive:1，几何 chunk 计划
     // 2,4,8,16,...），分辨率默认 960×540（&idleRes=1280x720 可调）。
     // NEE K 维持服务端默认（K 是全局符号，跨 session 配置有竞争，暂不开放）。
+    // 拖动档：8spp 单 chunk（progressive=0）。本地重投影负责跟手，远程帧
+    // 只负责“更新源图”；2spp 的 progressive 首帧在 Bistro 室内是纯萤火
+    // 虫，重投影后会变成星点拖影，所以这里直接要 8spp 的可用源帧。
     const DRAG = { width: 320, height: 180, sppBudget: 8, maxDepth: 4,
-                   neeK: 1, denoise: 1, progressive: 1 };
+                   neeK: 1, denoise: 1, progressive: 0 };
     const idleRes = (params.get('idleRes') || '960x540')
       .split('x').map(v => Math.max(16, parseInt(v, 10) || 0));
+    // 浏览器预览默认关闭自适应采样：本场景实测它只省 ~2% 预算，但在
+    // OIDN 下会让终帧的暗部/细节被过度平滑，和离线渲染对不上；均匀
+    // 采样 + OIDN 与 /image 终帧观感一致。
     const IDLE = { width: idleRes[0] || 960, height: idleRes[1] || 540,
-                   sppBudget: 128, maxDepth: 6, neeK: 2, denoise: 1, progressive: 1,
-                   adaptiveMin: 16, adaptiveCheck: 8, adaptiveThresh: 0.02 };
+                   sppBudget: 128, maxDepth: 6, neeK: 2, denoise: 1, progressive: 1 };
+    // ---- 交付模式（服务端 RENDER_SHOWCASE_MODEL=bistro-delivery）----
+    // 交互预览仍是渐进链；点“交付帧”才按静态交付的完整配置渲染：
+    // 独立外景 + daylight preset + 1920×1061 + 2048 自适应 spp + 单 chunk
+    // + CLI 降噪质量 2 + 同 seed。产出与 scripts/render_delivery_daylight.sh
+    // 一致（需要服务端以交付模式启动）。
+    let deliveryMode = false;
+    let deliveryRunning = false;
+    let deliveryRenderId = null;
+    const deliveryRes = (params.get('deliveryRes') || '1920x1061')
+      .split('x').map(v => Math.max(16, parseInt(v, 10) || 0));
+    const deliverySpp = Math.max(1, parseInt(params.get('deliverySpp') || '2048', 10) || 2048);
+    const DELIVERY = {
+      width: deliveryRes[0] || 1920, height: deliveryRes[1] || 1061,
+      sppBudget: deliverySpp, maxDepth: 12, neeK: 2, denoise: 1,
+      progressive: 0, fidelity: 1, denoiseQuality: 2,
+      adaptiveMin: 48, adaptiveCheck: 8, adaptiveThresh: 0.02
+    };
     // 页面可覆盖显示曝光（&exposure=1.75）；缺省跟随 session preset
     const exposure = Math.max(0, parseFloat(params.get('exposure')) || 0);
     if (exposure > 0) { DRAG.exposure = exposure; IDLE.exposure = exposure; }
@@ -210,15 +261,27 @@
     // 室外档(base)与室内档之间做 smoothstep 混合（display-only，不重置
     // 累积）。&exposure= 手动覆盖时禁用自动档。
     let autoExposure = null;
+    // 步入入口（可选的 preset 下发）：前墙上唯一允许穿越的开口（bistro 是
+    // 右门扇，下沿延伸到门底）。键盘移动时把前墙当有洞的实心面做碰撞，
+    // 其他位置停在墙外；null = 无碰撞。
+    let entryBox = null;
     // 运行时手动/自动（P0 曝光滑条）：autoOn=false 时用滑条值；URL &exposure=
     // 视为初始手动值并关闭自动档
     let manualExp = exposure > 0 ? exposure : 0;
     let autoOn = !(exposure > 0);
     // ---- B1 相机：FOV 与景深（?fov= &coc=；coc>0 即开启 DOF，对焦距离
     // 每次提交自动取轨道目标距离）----
-    const urlFov = Math.min(140, Math.max(10, parseFloat(params.get('fov')) || 0));
+    // 缺省 ?fov= 必须是 0（未设置），否则 Math.max(10,0)=10 会把
+    // session preset 的标定 FOV（如 bistro 的 40.5）覆盖成 10，画面被
+    // 放大约 4 倍。只有 URL 明确给了正数才钳到 10..140。
+    const urlFovRaw = parseFloat(params.get('fov')) || 0;
+    const urlFov = urlFovRaw > 0 ? Math.min(140, Math.max(10, urlFovRaw)) : 0;
     let fovTouched = urlFov > 0;   // 用户是否改过 FOV（URL 写回与 preset 覆盖用）
-    let dofCoc = Math.min(6, Math.max(0.5, parseFloat(params.get('coc')) || 0)) || 0;
+    let userFov = urlFov;          // 用户当前 FOV（滚轮/滑条），0 = 跟随 preset
+    // 与 FOV 同样的坑：Math.max(0.5, 0)=0.5 会把“未设置”变成“开景深”，
+    // 每次提交都带 focus=4/coc=0.5，整个预览（含终帧）都是 DOF 糊的。
+    const cocRaw = parseFloat(params.get('coc')) || 0;
+    let dofCoc = cocRaw > 0 ? Math.min(6, Math.max(0.5, cocRaw)) : 0;
     // ---- B2 画面（display-only，服务端不重置累积）：?sat= &tint= &bloom= ----
     // *Touched=false / bloom=-1 = 未设置（跟随 session preset 默认）
     let satTouched = params.has('sat');
@@ -227,13 +290,20 @@
     let dispTint = Math.min(2, Math.max(0.5, parseFloat(params.get('tint')) || 1));
     let dispBloom = params.has('bloom') ? (params.get('bloom') === '1' ? 1 : 0) : -1;
     // ---- B3 太阳（radiance 变化，服务端重置累积重染）：?sun=az,el,int ----
+    // sunTouched=false 表示“跟随 session preset 的标定阳光”。此前这里把
+    // 滑条默认值 90/12/85 当成用户设置随每次提交发送，覆盖了 bistro 的
+    // daylight rig（az30/el48/int8 量级），浏览器渲出来的街景过曝发蓝，
+    // 与服务端离线渲染完全对不上。只有 URL 或用户真正动过滑条才发送。
     let sun = null;
+    let sunTouched = false;
     if (params.get('sun')) {
       const s = params.get('sun').split(',').map(Number);
-      if (s.length === 3 && s.every(v => isFinite(v)))
+      if (s.length === 3 && s.every(v => isFinite(v))) {
         sun = { az: Math.max(0, Math.min(360, s[0])),
                 el: Math.max(0, Math.min(90, s[1])),
                 int: Math.max(0, Math.min(100, s[2])) };
+        sunTouched = true;
+      }
     }
     // ---- B4 暂停精修：停手后不再自动触发精修链 ----
     let refinePaused = false;
@@ -243,15 +313,20 @@
       if (!autoExposure) return 0;                       // 同步前不发送
       if (!autoExposure.indoor) return 0;                // 无室内档：用 session 默认
       const p = [pos.x, pos.y, pos.z];                   // Vector3 没有下标访问
-      let d2 = 0;
+      // 到 AABB 的有符号距离：外面为正，里面为负。过渡带以墙面为中心，
+      // 两侧各 indoorMargin（默认 1.5m）：还没进门时不提前提亮，进门后
+      // 再走 1.5m 到满档，两侧都不突兀。
+      let over2 = 0, inside = Infinity;
       for (let a = 0; a < 3; ++a) {
         const over = Math.max(autoExposure.min[a] - p[a],
                               p[a] - autoExposure.max[a], 0);
-        d2 += over * over;
+        over2 += over * over;
+        inside = Math.min(inside, p[a] - autoExposure.min[a],
+                          autoExposure.max[a] - p[a]);
       }
-      const d = Math.sqrt(d2);
+      const d = over2 > 0 ? Math.sqrt(over2) : -Math.max(0, inside);
       const m = Math.max(0.25, autoExposure.margin || 1.5);
-      const u = Math.min(1, Math.max(0, 1 - d / m));
+      const u = Math.min(1, Math.max(0, (m - d) / (2 * m)));
       const s = u * u * (3 - 2 * u);                     // smoothstep
       return autoExposure.base + (autoExposure.indoor - autoExposure.base) * s;
     }
@@ -288,8 +363,267 @@
     const overlay = document.createElement('img');
     overlay.alt = '';
     overlay.hidden = true;
-    overlay.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;z-index:10;transition:filter .25s ease-out;';
+    overlay.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;z-index:10;transition:filter .25s ease-out,opacity .15s linear;';
     document.body.appendChild(overlay);
+
+    // ---- 本地实时预览：深度图网格重投影 ----
+    // 服务端在每张预览旁下发 <=320x240 的 16-bit 线性深度和源相机姿态。
+    // 拖动时把深度重建为世界空间网格，用当前 OrbitControls 相机在本地
+    // 即时渲染；停手收到精修帧后再切回远端清晰图。没有深度（旧服务端 /
+    // 下载失败）时自动回退到原来的模糊帧。
+    const WARP_MAX_W = 320, WARP_MAX_H = 240;
+    const warpTexture = new THREE.Texture();
+    warpTexture.encoding = THREE.sRGBEncoding;
+    warpTexture.minFilter = THREE.LinearFilter;
+    warpTexture.magFilter = THREE.LinearFilter;
+    warpTexture.generateMipmaps = false;
+
+    const warpScene = new THREE.Scene();
+    const warpCamera = new THREE.PerspectiveCamera(45, 16 / 9, 0.05, 1000);
+    const warpPositions = new Float32Array(WARP_MAX_W * WARP_MAX_H * 3);
+    const warpUvs = new Float32Array(WARP_MAX_W * WARP_MAX_H * 2);
+    const warpIndices = new Uint32Array((WARP_MAX_W - 1) * (WARP_MAX_H - 1) * 6);
+    const warpZs = new Float32Array(WARP_MAX_W * WARP_MAX_H);
+    const warpSky = new Uint8Array(WARP_MAX_W * WARP_MAX_H);
+    const warpPosAttr = new THREE.BufferAttribute(warpPositions, 3);
+    const warpUvAttr = new THREE.BufferAttribute(warpUvs, 2);
+    const warpIdxAttr = new THREE.BufferAttribute(warpIndices, 1);
+    const warpGeometry = new THREE.BufferGeometry();
+    warpGeometry.setAttribute('position', warpPosAttr);
+    warpGeometry.setAttribute('uv', warpUvAttr);
+    warpGeometry.setIndex(warpIdxAttr);
+    warpGeometry.setDrawRange(0, 0);
+    const warpMaterial = new THREE.MeshBasicMaterial({
+      map: warpTexture, side: THREE.DoubleSide, toneMapped: false
+    });
+    const warpMesh = new THREE.Mesh(warpGeometry, warpMaterial);
+    warpMesh.frustumCulled = false;
+    warpScene.add(warpMesh);
+
+    // 背景层：源图先铺满 letterbox 区域，深度网格覆盖其上；重投影的
+    // 遮挡空洞会露出旧图颜色而不是黑缝。
+    const bgScene = new THREE.Scene();
+    const bgCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+    const bgQuad = new THREE.Mesh(
+      new THREE.PlaneGeometry(2, 2),
+      new THREE.MeshBasicMaterial({
+        map: warpTexture, depthTest: false, depthWrite: false, toneMapped: false,
+        // 遮挡空洞只透出暗底的旧图，不要让 ghost 和拉伸网格一样清晰。
+        transparent: true, opacity: 0.45
+      }));
+    bgQuad.position.z = -1;
+    bgQuad.frustumCulled = false;
+    bgScene.add(bgQuad);
+
+    let warpReady = false;       // 最新一帧有可用的深度/相机
+    let warpActive = false;      // 当前是否在显示本地重投影
+    let warpAspect = 16 / 9;
+    let previewFetchKey = null;  // renderId:sequence，同一帧只下载一次
+    let previewAbort = null;
+    // 本地重投影要的是“最新收到的帧”，不是“最新提交的渲染”：连续拖动时
+    // 几乎每帧都会因为客户端已提交更新的 renderId 而被丢弃，网格会停在
+    // 拖动起点。这里按 generation 单调接受，epoch 防止跨 session 串帧。
+    let previewEpoch = 0;
+    let shownFrameGeneration = 0;
+    // 当前重投影网格的源帧质量/姿态。低质量新帧（如精修链 2spp 首帧）
+    // 不降级源图，除非相机已经走远或源帧太旧。
+    let warpSource = null;
+    const warpCurrentDir = new THREE.Vector3();
+
+    function setWarpVisible(on) {
+      const next = warpEnabled && !!on && warpReady;
+      if (next === warpActive) {
+        if (!next) overlay.style.opacity = '1';
+        return;
+      }
+      warpActive = next;
+      dbg.warpActive = next;
+      if (next) dbg.warpShown++;
+      overlay.style.opacity = next ? '0' : '1';
+      // 低 spp 源帧的萤火虫在重投影后会拉成亮点；轻微模糊让它读作
+      // “运动中的大概”，而不是满屏闪烁的星点。
+      renderer.domElement.style.filter = next ? 'blur(2px)' : '';
+      // 切回远端帧时清掉画布，避免 img 的 letterbox 区域露出上一帧网格。
+      if (!next) clearWarpCanvas();
+    }
+
+    function clearWarpCanvas() {
+      const W = window.innerWidth, H = window.innerHeight;
+      renderer.setScissorTest(false);
+      renderer.setViewport(0, 0, W, H);
+      renderer.setClearColor(0x05070c, 1);
+      renderer.clear();
+    }
+
+    // 从 16-bit 线性深度 + 源相机重建世界空间网格。深度按 320x240 上限
+    // 采样；天空（q=0）放在远壳上，轮廓/深度跳变的格子丢弃避免拉丝。
+    function buildWarpMesh(depth, dw, dh, srcW, srcH, cam) {
+      if (!depth || dw < 2 || dh < 2 || dw > WARP_MAX_W || dh > WARP_MAX_H) return false;
+      const fwd = new THREE.Vector3(cam.direction[0], cam.direction[1], cam.direction[2]);
+      if (fwd.lengthSq() < 1e-8) return false;
+      fwd.normalize();
+      const up = new THREE.Vector3(cam.up[0], cam.up[1], cam.up[2]).normalize();
+      const right = new THREE.Vector3().crossVectors(fwd, up);
+      if (right.lengthSq() < 1e-8) return false;
+      right.normalize();
+      const vUp = new THREE.Vector3().crossVectors(right, fwd);
+      const camPos = new THREE.Vector3(cam.position[0], cam.position[1], cam.position[2]);
+      const tanFov = Math.tan((cam.fov || 45) * 0.5 * Math.PI / 180);
+      const aspect = srcW / srcH;
+      const depthScale = cam.depthScale > 0 ? cam.depthScale : 64;
+      const SKY_DIST = 200;
+      const ray = new THREE.Vector3();
+      for (let y = 0; y < dh; ++y) {
+        const ndcY = (1 - 2 * (y + 0.5) / dh) * tanFov;
+        for (let x = 0; x < dw; ++x) {
+          const i = y * dw + x;
+          const p3 = i * 3, p2 = i * 2;
+          const ndcX = (2 * (x + 0.5) / dw - 1) * aspect * tanFov;
+          ray.copy(fwd).addScaledVector(right, ndcX).addScaledVector(vUp, ndcY).normalize();
+          const q = depth[i];
+          const z = (q / 65535) * depthScale;
+          if (q === 0 || z < 1e-3) {
+            warpSky[i] = 1;
+            warpZs[i] = 0;
+            warpPositions[p3] = camPos.x + ray.x * SKY_DIST;
+            warpPositions[p3 + 1] = camPos.y + ray.y * SKY_DIST;
+            warpPositions[p3 + 2] = camPos.z + ray.z * SKY_DIST;
+          } else {
+            warpSky[i] = 0;
+            warpZs[i] = z;
+            const t = z / Math.max(1e-4, ray.dot(fwd));
+            warpPositions[p3] = camPos.x + ray.x * t;
+            warpPositions[p3 + 1] = camPos.y + ray.y * t;
+            warpPositions[p3 + 2] = camPos.z + ray.z * t;
+          }
+          warpUvs[p2] = (x + 0.5) / dw;
+          warpUvs[p2 + 1] = 1 - (y + 0.5) / dh;
+        }
+      }
+      let n = 0;
+      for (let y = 0; y < dh - 1; ++y) {
+        for (let x = 0; x < dw - 1; ++x) {
+          const i00 = y * dw + x, i10 = i00 + 1, i01 = i00 + dw, i11 = i01 + 1;
+          const skyCount = warpSky[i00] + warpSky[i10] + warpSky[i01] + warpSky[i11];
+          let keep = false;
+          if (skyCount === 4) {
+            keep = true;
+          } else if (skyCount === 0) {
+            const mn = Math.min(warpZs[i00], warpZs[i10], warpZs[i01], warpZs[i11]);
+            const mx = Math.max(warpZs[i00], warpZs[i10], warpZs[i01], warpZs[i11]);
+            keep = mn > 0 && mx < mn * 2.0;   // 轮廓/深度跳变不连三角面
+          }
+          if (!keep) continue;
+          warpIndices[n++] = i00; warpIndices[n++] = i10; warpIndices[n++] = i01;
+          warpIndices[n++] = i10; warpIndices[n++] = i11; warpIndices[n++] = i01;
+        }
+      }
+      warpPosAttr.updateRange.offset = 0;
+      warpPosAttr.updateRange.count = dw * dh * 3;
+      warpPosAttr.needsUpdate = true;
+      warpUvAttr.updateRange.offset = 0;
+      warpUvAttr.updateRange.count = dw * dh * 2;
+      warpUvAttr.needsUpdate = true;
+      warpIdxAttr.updateRange.offset = 0;
+      warpIdxAttr.updateRange.count = n;
+      warpIdxAttr.needsUpdate = true;
+      warpGeometry.setDrawRange(0, n);
+      warpAspect = aspect;
+      return n > 0;
+    }
+
+    // 源帧姿态与当前帧的差异（弧度 / 米），用于决定是否接受低质量新帧。
+    function sourceDelta(src, cam) {
+      const a = new THREE.Vector3(src.dir[0], src.dir[1], src.dir[2]).normalize();
+      const b = new THREE.Vector3(cam.direction[0], cam.direction[1],
+                                  cam.direction[2]).normalize();
+      const dot = Math.min(1, Math.max(-1, a.dot(b)));
+      const angle = Math.acos(dot);
+      const dx = src.pos[0] - cam.position[0];
+      const dy = src.pos[1] - cam.position[1];
+      const dz = src.pos[2] - cam.position[2];
+      return { angle, pos: Math.sqrt(dx * dx + dy * dy + dz * dz) };
+    }
+
+    // ---- 进门自动下沉 ----
+    // 从门洞上方飞进来时（y > 1.75），跨入室内 AABB 的瞬间自动缓降到
+    // 步行高度 1.7m，并把俯仰角缓慢抬平到 -5° 左右。第一人称下没有
+    // OrbitControls 的极角钳制，直接改 y / pitch 不会反弹。
+    // 离开室内立即取消；再次进入会重新触发；下沉结束后补一次精修提交。
+    let sinkActive = false;
+    let wasIndoor = false;
+    function updateAutoSink(dt) {
+      if (!entryBox || !autoExposure) return;
+      const inside = indoorContains(camera.position);
+      dbg.sinkState = [sinkActive ? 1 : 0, inside ? 1 : 0,
+                       Number(camera.position.y.toFixed(3))];
+      if (inside && !wasIndoor && camera.position.y > WALK_HEIGHT + 0.05) {
+        sinkActive = true;
+        dbg.autoSink = (dbg.autoSink || 0) + 1;
+      }
+      wasIndoor = inside;
+      if (!sinkActive) return;
+      if (!inside) { sinkActive = false; return; }
+      const dy = WALK_HEIGHT - camera.position.y;
+      if (Math.abs(dy) < 0.02) {
+        sinkActive = false;
+        dbg.sinkY = camera.position.y;
+        // 下沉结束的机位才是最终视角：补一次精修提交，避免画面停在
+        // 中途高度（下沉只改本地相机，不会自动触发服务端渲染）。
+        lastCameraChange = performance.now();
+        if (serverReady) scheduleIdle();
+        return;
+      }
+      const step = Math.max(0, Math.min(dt, 0.1));
+      camera.position.y += dy * (1 - Math.exp(-step * 4.5));
+      // 抬平视线（-15° → 约 -5°）
+      look.pitch += (-0.09 - look.pitch) * (1 - Math.exp(-step * 2.0));
+      applyLook();
+      dbg.liveCam = [camera.position.x, camera.position.y, camera.position.z];
+    }
+
+    function tickWarp(dt) {
+      if (!warpActive || !warpReady) return;
+      // 单层深度网格无法表达快速甩动产生的新视差：源帧与当前相机偏差
+      // 太大（>0.35rad / >1.2m）或源帧太旧（>2.5s）时，三角形会被拉成
+      // 长条。此时回退到远端旧帧（模糊）更接近“运动中大概”的观感；
+      // 下一张可接受的源帧到达时会自动切回重投影。
+      if (warpSource) {
+        warpCurrentDir.set(0, 0, -1).applyQuaternion(camera.quaternion);
+        const d = sourceDelta(warpSource, {
+          position: [camera.position.x, camera.position.y, camera.position.z],
+          direction: [warpCurrentDir.x, warpCurrentDir.y, warpCurrentDir.z]
+        });
+        const age = performance.now() - warpSource.time;
+        if (d.angle > 0.35 || d.pos > 1.2 || age > 2500) {
+          dbg.warpFallback = (dbg.warpFallback || 0) + 1;
+          setWarpVisible(false);
+          return;
+        }
+      }
+      warpCamera.position.copy(camera.position);
+      warpCamera.quaternion.copy(camera.quaternion);
+      warpCamera.fov = camera.fov;
+      warpCamera.aspect = warpAspect;
+      warpCamera.updateProjectionMatrix();
+      const W = window.innerWidth, H = window.innerHeight;
+      const ar = warpAspect > 0 ? warpAspect : 16 / 9;
+      let w = W, h = W / ar;
+      if (h > H) { h = H; w = H * ar; }
+      const x = (W - w) / 2, y = (H - h) / 2;
+      renderer.setScissorTest(false);
+      renderer.setViewport(0, 0, W, H);
+      renderer.setClearColor(0x05070c, 1);
+      renderer.clear();
+      renderer.setScissorTest(true);
+      renderer.setScissor(x, y, w, h);
+      renderer.setViewport(x, y, w, h);
+      renderer.autoClear = false;
+      renderer.render(bgScene, bgCamera);
+      renderer.render(warpScene, warpCamera);
+      renderer.autoClear = true;
+      renderer.setScissorTest(false);
+    }
 
     // ---- 展示 UI 包装（批：可展示性）----
     const style = document.createElement('style');
@@ -380,7 +714,7 @@
 
     const hint = document.createElement('div');
     hint.className = 're-chip re-hint';
-    hint.textContent = '拖动 环视 · 滚轮 进出建筑 · 停手自动精修';
+    hint.textContent = '左键拖动 视角 · WASD 移动 · Q/E 升降 · 滚轮 变焦 · 停手自动精修';
     document.body.appendChild(hint);
     setTimeout(() => { hint.style.opacity = '0'; }, 9000);
 
@@ -428,17 +762,23 @@
     panel.hidden = true;
 
     let saving = false;
-    function saveFrame() {
+    function saveFrame(renderId, force) {
       // 无损 PNG（服务端 /image = 精修终帧）；页面与服务器跨端口，用
       // fetch+blob 下载（a[download] 对跨源 URL 会被浏览器忽略）。
-      if (!submittedRenderId || saving) return;
+      const rid = renderId || submittedRenderId;
+      if (!rid || saving) return;
+      // /image 只在链终帧的编码落盘后存在；中途点击会 404。
+      if (!force && !(lastBudget > 0 && lastSample >= lastBudget)) {
+        show('仍在精修，完成后再保存');
+        return;
+      }
       saving = true;
-      fetch(endpoint(authPath(`/api/renders/${submittedRenderId}/image`)))
+      fetch(endpoint(authPath(`/api/renders/${rid}/image`)))
         .then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); })
         .then(b => {
           const a = document.createElement('a');
           a.href = URL.createObjectURL(b);
-          a.download = `raypr3sso_${submittedRenderId}.png`;
+          a.download = `raypr3sso_${rid}.png`;
           document.body.appendChild(a); a.click(); a.remove();
           setTimeout(() => URL.revokeObjectURL(a.href), 5000);
         })
@@ -451,23 +791,20 @@
     // 相机一开始移动就把当前（旧）帧糊 4px——旧帧全程保留，不出现黑屏。
     function applyBlur(sample, budget) {
       if (abOn) { overlay.style.filter = ''; return; }
+      // 所有预览帧都用 OIDN 强降噪后，旧的 4–5px “遮噪”模糊反而把
+      // 首帧街景糊成一团。只保留 1.5–2px 的运动柔化，随预算收敛到 0。
       const frac = budget > 0 ? sample / budget : 1;
-      const blurPx = budget <= 16 ? 4 : 5 * (1 - Math.min(1, frac));
+      const blurPx = budget <= 16 ? 1.5 : 2.0 * (1 - Math.min(1, frac));
       overlay.style.filter = `blur(${Math.max(0, blurPx).toFixed(1)}px)`;
     }
     let presetCam = null;   // session-ready 时的标定机位（服务端 preset）
     function applySessionCamera(info) {
       const c = info.camera;
-      const pos = new THREE.Vector3(c.position[0], c.position[1], c.position[2]);
-      const dir = new THREE.Vector3(c.direction[0], c.direction[1], c.direction[2]).normalize();
-      const maxSyncDist = Math.max(1, parseFloat(params.get('targetDist')) || 4);
-      const dist = Math.min(
-        Math.max(1, camera.position.distanceTo(controls.target)), maxSyncDist);
-      camera.position.copy(pos);
-      controls.target.copy(pos.clone().add(dir.multiplyScalar(dist)));
+      camera.position.set(c.position[0], c.position[1], c.position[2]);
       camera.fov = c.fov;
       camera.updateProjectionMatrix();
-      controls.update();
+      syncLookFromDirection(
+        new THREE.Vector3(c.direction[0], c.direction[1], c.direction[2]));
       presetCam = c;
     }
     function goHome() {
@@ -538,8 +875,20 @@
       + '<h4>太阳</h4>'
       + rowHtml('方位', rangeHtml('re-in-sunaz', 0, 360, 1, sun ? sun.az : 90), 're-v-sunaz')
       + rowHtml('高度', rangeHtml('re-in-sunel', 0, 90, 1, sun ? sun.el : 12), 're-v-sunel')
-      + rowHtml('强度', rangeHtml('re-in-sunint', 0, 100, 1, sun ? sun.int : 85), 're-v-sunint');
+      + rowHtml('强度', rangeHtml('re-in-sunint', 0, 100, 1, sun ? sun.int : 85), 're-v-sunint')
+      // 交付：仅交付模式显示（独立外景 + daylight preset，走静态交付配置）
+      + '<div id="re-deliver-wrap" hidden><h4 style="margin-top:12px">交付</h4>'
+      + '<div class="re-row"><button id="re-btn-deliver" style="flex:1;padding:6px 8px;'
+      + 'border-radius:4px;border:1px solid rgba(96,165,250,.5);'
+      + 'background:rgba(96,165,250,.2);color:#e2e8f0;cursor:pointer;'
+      + 'font:12px system-ui,sans-serif">交付帧 ' + deliverySpp + 'spp</button></div>'
+      + '<div class="re-row" style="margin-top:4px;color:#94a3b8;font-size:11px">'
+      + '独立外景 · daylight preset · ' + (deliveryRes[0] || 1920) + '×'
+      + (deliveryRes[1] || 1061) + '</div></div>';
     document.body.appendChild(panel);
+    const deliverWrap = document.getElementById('re-deliver-wrap');
+    const deliverBtn = document.getElementById('re-btn-deliver');
+    deliverBtn.addEventListener('click', toggleDelivery);
     const qRow = panel.querySelector('.re-q');
     QUALITIES.forEach((q, j) => {
       const b = document.createElement('button');
@@ -580,7 +929,8 @@
     fovVal.textContent = fovSlider.value + '°';
     fovSlider.addEventListener('input', () => {
       fovTouched = true;
-      camera.fov = parseFloat(fovSlider.value);
+      userFov = parseFloat(fovSlider.value);
+      camera.fov = userFov;
       camera.updateProjectionMatrix();
       fovVal.textContent = fovSlider.value + '°';
       if (serverReady) scheduleDrag();
@@ -647,16 +997,17 @@
     const sunAzV = document.getElementById('re-v-sunaz');
     const sunElV = document.getElementById('re-v-sunel');
     const sunIntV = document.getElementById('re-v-sunint');
-    const readSun = () => {
+    const readSun = (touched) => {
       sun = { az: parseFloat(sunAzSl.value), el: parseFloat(sunElSl.value),
               int: parseFloat(sunIntSl.value) };
+      if (touched) sunTouched = true;
       sunAzV.textContent = sun.az.toFixed(0) + '°';
       sunElV.textContent = sun.el.toFixed(0) + '°';
       sunIntV.textContent = sun.int.toFixed(0);
     };
-    readSun();
+    readSun(false);   // 只刷新标签；preset 同步前不发送
     [sunAzSl, sunElSl, sunIntSl].forEach(sl => {
-      sl.addEventListener('input', readSun);
+      sl.addEventListener('input', () => readSun(true));
       sl.addEventListener('change', () => {   // 释放即重染
         syncUrl();
         if (serverReady) submitRender(IDLE, { noCamera: true });
@@ -745,6 +1096,7 @@
     function abShow() {
       if (!chainFirstUrl) return;
       abOn = true;
+      setWarpVisible(false);   // A/B 分割线基于远端帧，不能用重投影网格
       abImg.src = chainFirstUrl;
       abImg.hidden = false; abDiv.hidden = false;
       abTagA.hidden = false; abTagB.hidden = false;
@@ -796,10 +1148,19 @@
       sceneWrap.lastElementChild.appendChild(b);
     });
     function switchScene(m) {
+      if (deliveryMode) return;   // 交付模式只服务独立外景
       if (m === model) return;
       model = m;
       serverReady = false;
       autoExposure = null;
+      warpReady = false;
+      warpSource = null;
+      setWarpVisible(false);
+      previewFetchKey = null;
+      ++previewEpoch;
+      shownFrameGeneration = 0;
+      if (previewAbort) { previewAbort.abort(); previewAbort = null; }
+      clearWarpCanvas();
       setBar(null);
       overlay.hidden = true;               // 旧场景帧不再代表新场景
       show('切换 ' + model);
@@ -827,7 +1188,7 @@
       if (satTouched) params.set('sat', dispSat); else params.delete('sat');
       if (tintTouched) params.set('tint', dispTint); else params.delete('tint');
       if (dispBloom >= 0) params.set('bloom', dispBloom ? '1' : '0'); else params.delete('bloom');
-      if (sun && (sun.az !== 90 || sun.el !== 12 || sun.int !== 85))
+      if (sunTouched && sun)
         params.set('sun', `${Math.round(sun.az)},${Math.round(sun.el)},${Math.round(sun.int)}`);
       else params.delete('sun');
       history.replaceState(null, '', `${location.pathname}?${params}`);
@@ -858,9 +1219,9 @@
       else if (k === 'p') document.getElementById('re-btn-pause').click();
       else if (k >= '1' && k <= '4') setQuality(parseInt(k, 10) - 1);
     });
-    // 触控适配：粗指针下芯片放大、提示换触控文案
+    // 触控适配：粗指针下芯片放大、提示换触控文案（第一人称移动/升降需键盘）
     if (window.matchMedia && matchMedia('(pointer: coarse)').matches)
-      hint.textContent = '单指 环视 · 双指 缩放 · 停手自动精修';
+      hint.textContent = '单指 视角 · 停手自动精修（移动/升降需键盘）';
 
     function endpoint(path) { return base + path; }
     function authPath(path) {
@@ -879,15 +1240,29 @@
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(payload || {})
-      }).then((response) => response.json());
+      }).then((response) =>
+        // 非 2xx 不能静默当成成功：session 过期（404）必须让调用方重建，
+        // 否则客户端会一直向已删除的 session 提交渲染，画面永远不再更新。
+        response.json().catch(() => ({})).then((data) => {
+          data = data || {};
+          if (!response.ok) {
+            data.status = response.status;
+            data.error = data.error || ('http_' + response.status);
+          }
+          return data;
+        })
+      );
     }
 
     function cameraPayload() {
-      const direction = controls.target.clone().sub(camera.position).normalize();
-      // 现场排障：记录最近一次提交的相机与轨道目标（window.__remoteDebug）
+      const direction = new THREE.Vector3();
+      camera.getWorldDirection(direction);
+      // 现场排障：记录最近一次提交的相机（target 仅为调试保留）
       dbg.lastCamera = {
         position: [camera.position.x, camera.position.y, camera.position.z],
-        target: [controls.target.x, controls.target.y, controls.target.z],
+        target: [camera.position.x + direction.x * 4,
+                 camera.position.y + direction.y * 4,
+                 camera.position.z + direction.z * 4],
         fov: camera.fov
       };
       return {
@@ -895,9 +1270,8 @@
         direction: [direction.x, direction.y, direction.z],
         up: [camera.up.x, camera.up.y, camera.up.z],
         fov: camera.fov,
-        // B1 景深：对焦距离自动取轨道目标距离（所见即所得），coc 是光圈
-        // 强度（px）；dofCoc=0 关闭（服务端 focus/coc 协议早已支持）
-        focus: dofCoc > 0 ? camera.position.distanceTo(controls.target) : 0,
+        // B1 景深：第一人称没有轨道目标，固定对焦 4m（coc=0 关闭）
+        focus: dofCoc > 0 ? 4 : 0,
         coc: dofCoc
       };
     }
@@ -907,14 +1281,21 @@
     // 现场排障计数器（控制台可直接读 window.__remoteDebug）
     const dbg = window.__remoteDebug = { dragFired: 0, idleFired: 0, submits: 0,
                                          skippedInFlight: 0, idleRetried: 0,
+                                         depthFetches: 0, warpBuilt: 0,
+                                         warpRejected: 0,
+                                         warpShown: 0, warpActive: false,
                                          sceneStages: [] };
     let interacting = false;
+    // Last camera change (damping long tail): the idle submit waits for the
+    // pose to settle so the refined frame matches what the user sees.
+    let lastCameraChange = 0;
 
     let lastSubmitOk = false;
     // opts.noCamera：display-only / 太阳变更的重提交不带相机（服务端相机
     // 未变化本来也不会 bump generation，显式省略更干净）。
     function submitRender(tier, opts) {
       opts = opts || {};
+      if (deliveryRunning) return;   // 交付帧渲染中，普通预览一律让路
       if (refinePaused && opts.noCamera) return;   // 暂停时不再自动精修
       if (!serverReady) return;   // P1：断线/场景切换期间不提交（防杂散请求）
       if (postInFlight) { dbg.skippedInFlight++; dirty = true; return; }
@@ -934,10 +1315,11 @@
       if (satTouched) payload.saturationBoost = dispSat;
       if (tintTouched) payload.warmTint = dispTint;
       if (dispBloom >= 0) payload.bloom = dispBloom;
-      if (sun) {
+      if (sunTouched && sun) {
         payload.sunAz = sun.az; payload.sunEl = sun.el; payload.sunInt = sun.int;
       }
       dbg.lastExposure = e;
+      dbg.lastPayload = payload;   // 排障：浏览器实际提交的渲染参数
       // 自动档下滑条跟随当前有效曝光（手动时用户在拖，不打扰）
       if (autoOn) {
         expSlider.value = e;
@@ -945,6 +1327,14 @@
       }
       postJson('/api/sessions/' + sessionId + '/render', payload)
         .then((result) => {
+          if (result && (result.status === 404 || result.error === 'session_not_found')) {
+            // Session 被 TTL/服务端重启回收：立刻重建，不要继续向死
+            // session 提交（旧代码忽略 HTTP 状态，表现为“假死”）。
+            serverReady = false;
+            lastSubmitOk = false;
+            createSession();
+            return;
+          }
           lastSubmitOk = true;
           if (result.generation) generation = result.generation;
           if (result.renderId && result.renderId !== submittedRenderId) {
@@ -968,6 +1358,7 @@
     // 拖动档：throttle 节流（设计 9：约 10-15Hz，服务端只保留最新 generation）。
     // change 事件在 damping 下有长尾，所以只认 start..end 区间内的 change。
     function scheduleDrag() {
+      if (deliveryRunning) return;   // 交付渲染期间不接受任何预览提交
       dirty = true;
       if (dragTimer) return;
       dragTimer = setTimeout(() => {
@@ -980,17 +1371,22 @@
     }
 
     // 精修档：用户停手（'end'）后 idleMs 触发；被 in-flight 跳过时短暂重试，
-    // 保证精修链最终一定被提交（debounce 语义落在 'end' 上，不受 damping
-    // 尾随 change 的干扰）。重试有上限：慢网络下 in-flight 长期不返回时
-    // 放弃本次（置回 dirty，下一次交互/refresh 会重新触发），避免无限转。
+    // 保证精修链最终一定被提交。OrbitControls 的 damping 在 'end' 之后还会
+    // 持续发 change（相机惯性滑动），所以提交前还要等姿态静默一小段，
+    // 否则精修帧用的是滑动中途的机位，和最终视角对不上。
     const IDLE_RETRY_MAX = 5;
     let idleRetries = 0;
     function scheduleIdle() {
+      if (deliveryRunning) return;   // 交付渲染期间不自动精修
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
+      const attempt = () => {
         idleTimer = null;
         if (refinePaused) { idleRetries = 0; return; }   // B4：暂停精修
         if (interacting) { idleRetries = 0; return; }
+        if (performance.now() - lastCameraChange < 180) {
+          idleTimer = setTimeout(attempt, 80);
+          return;
+        }
         if (postInFlight) {
           if (++idleRetries > IDLE_RETRY_MAX) { idleRetries = 0; return; }
           dbg.idleRetried++;
@@ -1001,40 +1397,264 @@
         dbg.idleFired++;
         dirty = false;
         submitRender(IDLE);
-      }, idleMs);
+      };
+      idleTimer = setTimeout(attempt, idleMs);
     }
 
-    controls.addEventListener('start', () => {
+    // ---- 交付帧（独立外景 + daylight preset，静态交付同配置）----
+    function deliveryResetUi(message) {
+      deliveryRunning = false;
+      deliveryRenderId = null;
+      look.enabled = true;
+      deliverBtn.textContent = '交付帧 ' + deliverySpp + 'spp';
+      if (message) show(message);
+    }
+    function cancelDelivery() {
+      if (!deliveryRunning) return;
+      const rid = deliveryRenderId;
+      deliveryResetUi('交付已取消');
+      if (rid)
+        fetch(endpoint(authPath(`/api/renders/${rid}/cancel`)),
+              { method: 'POST' }).catch(() => {});
+      scheduleIdle();
+    }
+    function toggleDelivery() {
+      if (deliveryRunning) { cancelDelivery(); return; }
+      if (!serverReady || !sessionId) { show('服务端未连接'); return; }
+      if (!presetCam) { show('机位未同步'); return; }
+      deliveryRunning = true;
+      deliveryRenderId = null;
+      look.enabled = false;
+      if (dragTimer) { clearTimeout(dragTimer); dragTimer = null; }
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (previewAbort) { previewAbort.abort(); previewAbort = null; }
+      setWarpVisible(false);
+      // 回标定机位 + 复位显示/太阳覆盖：/home 在服务端做同样的事，
+      // 但这里先把本地轨道和滑条同步，避免用户误以为用的是旧视角。
+      applySessionCamera({ camera: presetCam });
+      autoOn = true;
+      satTouched = false; tintTouched = false; sunTouched = false;
+      if (autoExposure && autoExposure.base > 0) {
+        expSlider.value = autoExposure.base;
+        expLabel.textContent = autoExposure.base.toFixed(1);
+      }
+      satSlider.value = 1; satVal.textContent = '1.00';
+      tintSlider.value = 1; tintVal.textContent = '1.00';
+      deliverBtn.textContent = '取消交付';
+      show('交付渲染中 · ' + DELIVERY.width + '×' + DELIVERY.height +
+           ' / ' + deliverySpp + 'spp（单帧，无中间帧）');
+      setBar(null);
+      const deliveryExposure = autoExposure && autoExposure.base > 0
+        ? autoExposure.base : 0.65;
+      postJson('/api/sessions/' + sessionId + '/home', {})
+        .then((home) => {
+          if (!home || home.status === 404) throw new Error('session');
+          const payload = Object.assign({}, DELIVERY, {
+            exposure: deliveryExposure,
+            resetAccumulation: 1
+          });
+          return postJson('/api/sessions/' + sessionId + '/render', payload);
+        })
+        .then((result) => {
+          if (!result) return;
+          if (result.status === 404) throw new Error('session');
+          if (!result.renderId) {
+            deliveryResetUi('交付提交失败: ' + (result.error || '?'));
+            return;
+          }
+          deliveryRenderId = result.renderId;
+          submittedRenderId = result.renderId;
+          if (result.generation) generation = result.generation;
+          chainFirstUrl = null;
+          if (abOn) abHide();
+        })
+        .catch((err) => {
+          const lost = err && err.message === 'session';
+          deliveryResetUi(lost ? '会话已重建，请重试交付' : '交付提交失败');
+          if (lost) createSession();
+        });
+    }
+
+    // ---- 第一人称交互：键盘位置 / 左键视角 / 滚轮 FOV ----
+    // 相机不再围绕轨道 target 旋转；begin/touch/end 三段沿用原来的
+    // "拖动档即时预览 → 停手精修" 节奏。
+    function beginInteract() {
       interacting = true;
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
       if (serverReady && !overlay.hidden && !abOn) overlay.style.filter = 'blur(4px)';
       if (serverReady) scheduleDrag();
-    });
-    controls.addEventListener('change', () => {
+      if (warpReady && !abOn) setWarpVisible(true);
+    }
+    function touchCamera() {
+      lastCameraChange = performance.now();
       if (serverReady && interacting) scheduleDrag();
-    });
-    controls.addEventListener('end', () => {
+    }
+    function endInteract() {
       interacting = false;
+      lastCameraChange = performance.now();
       if (!serverReady) return;
       scheduleDrag();
       scheduleIdle();
+    }
+
+    const WALK_HEIGHT = 1.7;      // 步行/人眼高度（世界坐标）
+
+    function indoorContains(p) {
+      if (!autoExposure) return false;
+      const mn = autoExposure.min, mx = autoExposure.max;
+      return p.x >= mn[0] && p.x <= mx[0] &&
+             p.y >= mn[1] && p.y <= mx[1] &&
+             p.z >= mn[2] && p.z <= mx[2];
+    }
+
+    // 前墙平面碰撞：只拦 x 方向穿越。入口矩形内放行；矩形外停在墙外
+    // 0.35m（从室内往外同理），y/z 分量保留（表现为沿墙滑动）。
+    function clampAtWall(from, delta) {
+      if (!entryBox || Math.abs(delta.x) < 1e-9) return;
+      const wallX = entryBox.min[0];
+      if ((from.x - wallX) * (from.x + delta.x - wallX) >= 0) return;
+      const k = (wallX - from.x) / delta.x;
+      const cy = from.y + delta.y * k;
+      const cz = from.z + delta.z * k;
+      if (cy >= entryBox.min[1] && cy <= entryBox.max[1] &&
+          cz >= entryBox.min[2] && cz <= entryBox.max[2]) return;  // 走开口
+      if (autoExposure) {
+        const mn = autoExposure.min, mx = autoExposure.max;
+        if (cz < mn[2] - 1 || cz > mx[2] + 1 ||
+            cy < mn[1] - 1 || cy > mx[1] + 1) return;   // 建筑立面范围外
+      }
+      delta.x = (from.x < wallX ? wallX - 0.35 : wallX + 0.35) - from.x;
+    }
+
+    // ---- 视角：按住左键拖动（无指针锁定，UI 可正常操作）----
+    let looking = false, lookX = 0, lookY = 0;
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !look.enabled || deliveryRunning) return;
+      looking = true;
+      lookX = e.clientX; lookY = e.clientY;
+      try { renderer.domElement.setPointerCapture(e.pointerId); } catch (_) {}
+      beginInteract();
     });
+    renderer.domElement.addEventListener('pointermove', (e) => {
+      if (!looking) return;
+      const dx = e.clientX - lookX, dy = e.clientY - lookY;
+      lookX = e.clientX; lookY = e.clientY;
+      if (!dx && !dy) return;
+      look.yaw -= dx * LOOK_SENS;
+      look.pitch = Math.max(-PITCH_LIMIT,
+        Math.min(PITCH_LIMIT, look.pitch - dy * LOOK_SENS));
+      applyLook();
+      touchCamera();
+    });
+    const stopLook = () => {
+      if (!looking) return;
+      looking = false;
+      endInteract();
+    };
+    renderer.domElement.addEventListener('pointerup', stopLook);
+    renderer.domElement.addEventListener('pointercancel', stopLook);
+    window.addEventListener('blur', () => {
+      if (looking) stopLook();
+      if (look.keys.size) { look.keys.clear(); endInteract(); }
+    });
+
+    // ---- 键盘：WASD 水平移动，Q/E 降/升，Shift 加速 ----
+    const MOVE_KEYS = {
+      KeyW: 'w', KeyA: 'a', KeyS: 's', KeyD: 'd',
+      KeyQ: 'q', KeyE: 'e', ShiftLeft: 'shift', ShiftRight: 'shift'
+    };
+    window.addEventListener('keydown', (e) => {
+      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+      const k = MOVE_KEYS[e.code];
+      if (!k || !look.enabled || deliveryRunning) return;
+      e.preventDefault();
+      if (!look.keys.size) beginInteract();
+      look.keys.add(k);
+    });
+    window.addEventListener('keyup', (e) => {
+      const k = MOVE_KEYS[e.code];
+      if (!k) return;
+      if (!look.keys.delete(k)) return;
+      if (!look.keys.size) endInteract();
+    });
+
+    // ---- 滚轮：FOV 变焦（只改镜头，不移动相机）----
+    let zoomEndTimer = null;
+    function onWheelZoom(e) {
+      if (e.target !== renderer.domElement) return;   // 面板/滑条不劫持
+      if (!look.enabled || deliveryRunning) { e.preventDefault(); return; }
+      e.preventDefault();
+      e.stopPropagation();
+      const dy = e.deltaMode === 1 ? e.deltaY * 33
+               : e.deltaMode === 2 ? e.deltaY * 800 : e.deltaY;
+      const fov = Math.max(FOV_MIN, Math.min(FOV_MAX, camera.fov + dy * 0.02));
+      if (Math.abs(fov - camera.fov) < 1e-3) return;
+      camera.fov = fov;
+      camera.updateProjectionMatrix();
+      fovTouched = true;
+      userFov = fov;
+      fovSlider.value = Math.round(fov);
+      fovVal.textContent = Math.round(fov) + '°';
+      if (!interacting) beginInteract();
+      touchCamera();
+      if (zoomEndTimer) clearTimeout(zoomEndTimer);
+      zoomEndTimer = setTimeout(() => {
+        zoomEndTimer = null;
+        syncUrl();
+        endInteract();
+      }, 220);
+    }
+    window.addEventListener('wheel', onWheelZoom, { capture: true, passive: false });
+
+    // ---- 每帧移动（键盘持续按住）：水平方向由 yaw 决定，Q/E 单独升降 ----
+    function tickMovement(dt) {
+      if (!look.enabled || deliveryRunning || !look.keys.size) return;
+      const k = look.keys;
+      let f = 0, s = 0, v = 0;
+      if (k.has('w')) f += 1;
+      if (k.has('s')) f -= 1;
+      if (k.has('d')) s += 1;
+      if (k.has('a')) s -= 1;
+      if (k.has('e')) v += 1;
+      if (k.has('q')) v -= 1;
+      if (!f && !s && !v) return;
+      const dist = look.speed * (k.has('shift') ? 2.5 : 1) *
+                   Math.max(0, Math.min(dt, 0.05));
+      const sy = Math.sin(look.yaw), cy = Math.cos(look.yaw);
+      const delta = new THREE.Vector3(
+        (-sy * f + cy * s) * dist,
+        v * dist,
+        (-cy * f - sy * s) * dist);
+      clampAtWall(camera.position, delta);
+      camera.position.add(delta);
+      // 高度钳制：地面 0.35m；在室内 x/z 范围内且还没高过屋顶时，
+      // 钳到天花板下方（在屋顶上方飞行不受影响）
+      let maxY = 60;
+      if (autoExposure) {
+        const mn = autoExposure.min, mx = autoExposure.max;
+        const p = camera.position;
+        if (p.x > mn[0] && p.x < mx[0] && p.z > mn[2] && p.z < mx[2] &&
+            p.y < mx[1] + 0.1)
+          maxY = mx[1] - 0.3;
+      }
+      camera.position.y = Math.max(0.35, Math.min(maxY, camera.position.y));
+      camera.updateMatrixWorld();
+      touchCamera();
+    }
 
     function onEvent(msg) {
       if (msg.type === 'session-ready') {
         serverReady = true;
-        // 服务端 session 的相机是标定机位（preset）：先同步到本地轨道再提交，
+        // 服务端 session 的相机是标定机位（preset）：同步位置/朝向再提交，
         // 避免页面默认机位覆盖它（例如 Bistro 内景被推到墙外导致一片漆黑）。
-        // 目标距离钳到 targetDist（默认 4m，房间尺度）：继承默认机位的 ~15m
-        // 会让内景起步的 target 落在穿墙远处，一旋转轨道就整体扫出楼外。
-        // 外景大范围浏览可传 &targetDist=12。相机 pos/朝向不变，首帧不变。
+        // 第一人称模式没有轨道 target；&targetDist 参数已不再使用。
         fetch(endpoint(authPath('/api/sessions/' + sessionId)))
           .then((response) => response.json())
           .then((info) => {
-            applySessionCamera(info);          // 同步轨道 + 缓存标定机位（R 回位用）
-            // B1：FOV 默认跟随 session preset；?fov= / 用户改过则覆盖
-            if (fovTouched) {
-              camera.fov = urlFov;
+            applySessionCamera(info);          // 同步标定机位 + 缓存（R 回位用）
+            // B1：FOV 默认跟随 session preset；用户滚轮/滑条/URL 改过则保留
+            if (userFov > 0) {
+              camera.fov = userFov;
               camera.updateProjectionMatrix();
             }
             fovSlider.value = Math.round(camera.fov);
@@ -1048,10 +1668,10 @@
               tintSlider.value = info.warmTint;
               tintVal.textContent = info.warmTint.toFixed(2);
             }
-            if (!sun && info.sun && info.sun.has) {
+            if (!sunTouched && info.sun && info.sun.has) {
               sunAzSl.value = info.sun.az; sunElSl.value = info.sun.el;
               sunIntSl.value = info.sun.int;
-              readSun();
+              readSun(false);   // 显示 preset 阳光，但不构成 override
             }
             // 室内自动提亮档参数（server 从 preset 下发；indoorExposure 0 = 无）
             autoExposure = {
@@ -1061,6 +1681,11 @@
               max: info.indoorMax || [0, 0, 0],
               margin: info.indoorMargin || 1.5
             };
+            dbg.autoExposure = autoExposure;   // E2E：核对跨界位置与曝光
+            if (info.entryMin && info.entryMax) {
+              entryBox = { min: info.entryMin, max: info.entryMax };
+              dbg.entryBox = entryBox;
+            }
             // 自动档下把滑条/读数同步到当前基准曝光
             if (autoOn) {
               expSlider.value = autoExposure.base;
@@ -1068,10 +1693,12 @@
             }
             setBar(0);
             show(model + ' ready');
-            scheduleDrag();
+            // 首帧由精修链负责；此前这里还会立即提交一帧拖动档，但 400ms
+            // 后的精修提交会把拖动块取消在半路（实测只剩 2spp），首帧反而
+            // 是萤火虫。只留精修链，源帧质量单调上升。
             scheduleIdle();
           })
-          .catch(() => { setBar(0); show(model + ' ready'); scheduleDrag(); scheduleIdle(); });
+          .catch(() => { setBar(0); show(model + ' ready'); scheduleIdle(); });
         return;
       }
       if (msg.type === 'scene-progress') {
@@ -1087,12 +1714,22 @@
               (msg.done > 0 ? ' ' + msg.done : '')));
         return;
       }
-      if (msg.type === 'progress' || msg.type === 'preview-ready') {
-        // 旧帧丢弃：只显示当前提交链、当前 generation、更大 sequence 的帧
-        if (msg.renderId !== submittedRenderId) return;
-        if (msg.generation < generation) return;
+      // progress 只是元数据；图像统一由 preview-ready 驱动，避免同一帧
+      // 被两个事件各下载一次，也避免 chunk 间隔统计被重复事件污染。
+      if (msg.type === 'progress') return;
+      if (msg.type === 'preview-ready') {
+        // 旧帧丢弃：generation 单调（取消链的晚到帧不会回退），同一 render
+        // 内 sequence 单调。注意不再要求 renderId == submittedRenderId：
+        // 连续拖动时那条规则会丢掉所有在途帧，本地重投影永远追不上相机。
+        if (msg.generation < shownFrameGeneration) return;
         if (msg.renderId === shownRenderId && msg.sequence <= shownSequence) return;
         if (!msg.previewUrl) return;
+        const epoch = previewEpoch;
+        const key = msg.renderId + ':' + msg.sequence;
+        if (previewFetchKey === key) return;   // 同一帧只下载一次
+        previewFetchKey = key;
+        if (previewAbort) previewAbort.abort();
+        const abort = previewAbort = new AbortController();
         // P1 统计：chunk 间隔（预览事件到达时刻）+ 采样计数
         const nowT = performance.now();
         if (lastPrevT) { cadence.push(nowT - lastPrevT); if (cadence.length > 8) cadence.shift(); }
@@ -1100,19 +1737,30 @@
         lastSample = msg.sample; lastBudget = msg.sampleBudget;
         sampleHist.push(msg.sample); if (sampleHist.length > 8) sampleHist.shift();
         if (!chainFirstUrl) { chainFirstUrl = new URL(authPath(msg.previewUrl), base).toString(); chainFirstSample = msg.sample; }
-        // B5：fetch→blob→objectURL 单次取图解码（此前 probe+overlay 对同一
-        // URL 取图/解码两次）；解码完成后再上屏，晚到的旧帧按 sequence 丢弃。
+        // 图像 + 深度并行取（旧的 in-flight 直接 abort）；解码完成后再上屏，
+        // 晚到的旧帧按 sequence 丢弃。
         const url = new URL(authPath(msg.previewUrl), base).toString();
+        const depthUrl = warpEnabled && msg.depthUrl
+          ? new URL(authPath(msg.depthUrl), base).toString() : null;
         const seq = msg.sequence, rid = msg.renderId;
-        fetch(url)
-          .then((r) => { if (!r.ok) throw new Error(r.status); return r.blob(); })
-          .then((blob) => {
-            if (rid !== submittedRenderId ||
-                (rid === shownRenderId && seq <= shownSequence)) return;
+        const depthW = msg.depthWidth | 0, depthH = msg.depthHeight | 0;
+        const cameraMsg = msg.camera || null;
+        const imgP = fetch(url, {signal: abort.signal})
+          .then((r) => { if (!r.ok) throw new Error(r.status); return r.blob(); });
+        const depP = depthUrl
+          ? fetch(depthUrl, {signal: abort.signal})
+              .then((r) => (r.ok ? r.arrayBuffer() : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+        Promise.all([imgP, depP])
+          .then(([blob, depBuf]) => {
+            if (epoch !== previewEpoch || msg.generation < shownFrameGeneration) return;
             const objUrl = URL.createObjectURL(blob);
             const probe = new Image();
             probe.onload = () => {
-              if (rid !== submittedRenderId || seq <= shownSequence) {
+              if (epoch !== previewEpoch ||
+                  msg.generation < shownFrameGeneration ||
+                  (rid === shownRenderId && seq <= shownSequence)) {
                 URL.revokeObjectURL(objUrl);
                 return;
               }
@@ -1120,8 +1768,94 @@
               overlayObjUrl = objUrl;
               overlay.src = objUrl;
               overlay.hidden = false;
+              if (!warpActive) overlay.style.opacity = '1';
               shownRenderId = rid;
               shownSequence = seq;
+              shownFrameGeneration = msg.generation;
+              // 排障：确认上屏的到底是哪一帧/哪台相机（浏览器 vs 服务端对比）
+              dbg.lastPreview = {
+                renderId: rid, sequence: seq, sample: msg.sample,
+                budget: msg.sampleBudget, camera: cameraMsg,
+                width: msg.width, height: msg.height
+              };
+              dbg.lastShown = {
+                renderId: rid, sequence: seq, sample: msg.sample,
+                naturalWidth: probe.naturalWidth,
+                naturalHeight: probe.naturalHeight,
+                opacity: overlay.style.opacity, filter: overlay.style.filter,
+                warpActive: warpActive
+              };
+              // 深度 + 源相机 → 本地重投影网格。失败（旧服务端/下载失败）
+              // 时 warpReady=false，沿用原来的模糊帧回退。
+              let built = false, keepSource = false;
+              if (depBuf && cameraMsg && depthW >= 2 && depthH >= 2 &&
+                  depBuf.byteLength >= depthW * depthH * 2) {
+                dbg.depthFetches++;
+                // 质量/姿态策略：低 spp 新帧不降级源图（精修链首帧 2spp
+                // 在 Bistro 室内是纯萤火虫），除非相机已经明显走远或源帧
+                // 超过 1.5s——否则重投影会一直停留在旧的高质量帧。
+                let accept = true;
+                if (warpSource) {
+                  const d = sourceDelta(warpSource, cameraMsg);
+                  const age = performance.now() - warpSource.time;
+                  accept = msg.sample >= warpSource.sample || age > 1500 ||
+                           d.angle > 0.25 || d.pos > 0.5 ||
+                           Math.abs((cameraMsg.fov || 45) -
+                                    (warpSource.fov || 45)) > 5;
+                  // 姿态几乎没变、样本却更少：拒绝降级（运动中低质量源帧
+                  // 重投影后会拉出长条/萤火虫拖影）。
+                  if (accept && msg.sample < warpSource.sample &&
+                      d.angle < 0.12 && d.pos < 0.35)
+                    accept = false;
+                }
+                if (!accept) {
+                  keepSource = true;
+                  dbg.warpRejected = (dbg.warpRejected || 0) + 1;
+                } else {
+                  const depth = new Uint16Array(depBuf, 0, depthW * depthH);
+                  const srcW = msg.width || probe.naturalWidth || depthW;
+                  const srcH = msg.height || probe.naturalHeight || depthH;
+                  warpTexture.image = probe;
+                  warpTexture.needsUpdate = true;
+                  built = buildWarpMesh(
+                    depth, depthW, depthH, srcW, srcH,
+                    { position: cameraMsg.position, direction: cameraMsg.direction,
+                      up: cameraMsg.up, fov: cameraMsg.fov,
+                      depthScale: msg.depthScale });
+                  if (built) {
+                    warpSource = {
+                      sample: msg.sample, generation: msg.generation,
+                      time: performance.now(), pos: cameraMsg.position.slice(),
+                      dir: cameraMsg.direction.slice(), fov: cameraMsg.fov
+                    };
+                    dbg.warpBuilt++;
+                  }
+                }
+              }
+              if (built) {
+                warpReady = true;
+                if (interacting && !abOn && msg.sampleBudget <= 16) {
+                  // 拖动档帧到达：切到本地重投影（覆盖旧帧，跟手）
+                  setWarpVisible(true);
+                } else if (!interacting && msg.sampleBudget > 16 &&
+                           msg.sample >= 8) {
+                  // 精修帧到达且已经有可用样本：切回远端清晰图。
+                  // 2spp 首帧继续用本地重投影，避免闪回萤火虫画面。
+                  setWarpVisible(false);
+                }
+              } else if (keepSource) {
+                // 新帧被质量策略拒绝（例如精修链 2spp 首帧）：继续显示
+                // 已有的高质量源网格，直到精修样本足够再切回远端图。
+                if (!interacting && msg.sampleBudget > 16 &&
+                    msg.sample < 8 && warpReady) {
+                  setWarpVisible(true);
+                }
+              } else {
+                // 深度缺失/网格无效：清掉源元数据，下一帧有深度时重新接受。
+                warpReady = false;
+                warpSource = null;
+                if (warpActive) setWarpVisible(false);
+              }
               applyBlur(msg.sample, msg.sampleBudget);
               setBar(msg.sampleBudget > 0 ? msg.sample / msg.sampleBudget : null);
               const eta = etaSeconds();
@@ -1133,16 +1867,30 @@
             probe.onerror = () => URL.revokeObjectURL(objUrl);
             probe.src = objUrl;
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            if (previewFetchKey === key) previewFetchKey = null;
+          });
         return;
       }
       if (msg.type === 'render-completed') {
         setBar(1);
+        if (deliveryRunning && msg.renderId === deliveryRenderId) {
+          const rid = deliveryRenderId;
+          deliveryResetUi('交付完成 · 正在保存 PNG');
+          saveFrame(rid, true);
+          return;
+        }
         show(model + ' done spp ' + msg.sample);
         return;
       }
-      if (msg.type === 'render-canceled') {
-        show(model + ' canceled — moving?');
+      if (msg.type === 'render-canceled' || msg.type === 'render-failed') {
+        if (deliveryRunning && msg.renderId === deliveryRenderId) {
+          deliveryResetUi(msg.type === 'render-failed' ? '交付失败' : '交付已中止');
+          return;
+        }
+        show(msg.type === 'render-failed' ? (model + ' failed')
+                                          : (model + ' canceled — moving?'));
         return;
       }
       if (msg.type === 'server-error') {
@@ -1176,7 +1924,7 @@
           createSession();
           return;
         }
-        setTimeout(connect, Math.min(1000 * connectAttempts, 5000));
+        setTimeout(connect, Math.min(300 * connectAttempts, 5000));
       };
       sock.onerror = () => { try { sock.close(); } catch (_) {} };
     }
@@ -1191,16 +1939,47 @@
       sampleHist.length = 0;
       cadence.length = 0;
       chainFirstUrl = null;
+      warpReady = false;
+      warpSource = null;
+      setWarpVisible(false);
+      previewFetchKey = null;
+      ++previewEpoch;
+      shownFrameGeneration = 0;
+      if (previewAbort) { previewAbort.abort(); previewAbort = null; }
+      clearWarpCanvas();
       abHide();
       setBar(null);
       errCard.hidden = true;
       postJson('/api/sessions', { model: model })
         .then((result) => {
+          // 交付模式：服务端只安装 daylight rig，普通场景会被 409 拒绝，
+          // 自动切到服务端指定的 showcase 场景再建一次 session。
+          if (result.error === 'delivery_mode' && result.showcaseModel &&
+              result.showcaseModel !== model) {
+            model = result.showcaseModel;
+            deliveryMode = true;
+            params.set('model', model);
+            syncUrl();
+            syncSceneButtons();
+            createSession();
+            return;
+          }
+          if (result.error === 'delivery_mode_required') {
+            errCard.hidden = false;
+            show('服务端未启用交付模式');
+            return;
+          }
           if (!result.sessionId) { errCard.hidden = false; show('rejected: ' + (result.error || '?')); return; }
+          if (result.showcaseModel) deliveryMode = true;
           sessionId = result.sessionId;
+          dbg.sessionId = sessionId;   // 排障：确认重建后的 session
           generation = 0;
           socketWanted = true;
           errCard.hidden = true;
+          if (deliveryMode) {
+            sceneWrap.style.display = 'none';   // 交付模式只服务一个场景
+            deliverWrap.hidden = false;
+          }
           show('loading ' + model);
           connect();
         })
@@ -1213,8 +1992,36 @@
         });
     }
 
+    // 关页/刷新：立刻释放 session（GPU 显存与在跑渲染链），不要等 900s TTL。
+    // sendBeacon 无法带 Authorization 头，token 走 query（服务端两种都认）。
+    function releaseSession() {
+      socketWanted = false;
+      if (sock) {
+        sock.onclose = null;
+        try { sock.close(); } catch (_) {}
+        sock = null;
+      }
+      if (!sessionId) return;
+      dbg.sessionId = null;
+      const url = endpoint(authPath('/api/sessions/' + sessionId + '/close'));
+      if (navigator.sendBeacon) navigator.sendBeacon(url);
+      else fetch(url, { method: 'POST', keepalive: true }).catch(() => {});
+    }
+    window.addEventListener('pagehide', releaseSession);
+    // bfcache 恢复：session 已被关掉，重新建（socketWanted 在 release 里置 false）。
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted) createSession();
+    });
+
     createSession();
-    return { refresh: () => { if (serverReady) { scheduleDrag(); scheduleIdle(); } } };
+    return {
+      tick: (dt) => {
+        tickMovement(dt || 0.016);
+        tickWarp();
+        updateAutoSink(dt || 0.016);
+      },
+      refresh: () => { if (serverReady) { scheduleDrag(); scheduleIdle(); } }
+    };
   }
 
   window.addEventListener('DOMContentLoaded', App.boot);
