@@ -3,11 +3,13 @@
 **一句话**：从零实现的 CUDA 路径追踪渲染器（Disney BSDF / MIS / BVH / 波前管线 / 自研降噪与调色），
 对标 NVIDIA 官方 Bistro 渲染图逐区域校准（2026-11 修复 FBX UV 镜像后，已完成曝光/曲线重标定与 foliage P0–P3），
 并通过内置的远程渲染服务在浏览器里
-**实时渐进查看**——首帧 ~0.8s，拖动环视、滚轮进出建筑，停手后 960×540@128spp 自动精修。
+**实时渐进查看**——默认白天街面机位，第一人称操作（左键拖动视角、WASD 移动、
+Q/E 升降、滚轮变焦，本地深度重投影跟手），停手后 960×540@128spp 自动精修；
+首帧约几秒（8spp+OIDN），完整收敛约 1 分钟级（V100）。
 
 <p>
 <img src="gallery/delivery_20261127.jpg" width="49%" alt="白天外景交付帧 1920×1061（2010spp，2026-11-27）"/>
-<img src="gallery/refine.gif" width="49%" alt="浏览器渐进精修演示"/>
+<img src="gallery/refine.gif" width="49%" alt="浏览器渐进精修演示（早期 2–30spp 中间帧；收敛帧见下文的实测截图）"/>
 </p>
 
 ## 30 秒上手
@@ -23,8 +25,8 @@
 
 | 特性 | 数字 |
 |------|------|
-| 浏览器实时查看（拖动档 320×180@8spp） | 首帧 ~0.8s，JPEG 预览 ~130KB |
-| 渐进精修（960×540 @128spp，自适应采样 + OIDN 终帧） | ~8s 完整收敛，spp 进度条实时可见 |
+| 浏览器实时查看（交互档 320×180@8spp + 深度重投影，WASD/QE/左键/滚轮） | 首帧约几秒（8spp+OIDN），交互源帧 300ms；JPEG 预览 50–190KB（960×540） |
+| 渐进精修（960×540 @128spp，OIDN 中间/终帧；浏览器默认关自适应） | 约 1 分钟级完整收敛（V100；取决于 OIDN 与 GPU 占用），spp/ETA 实时可见 |
 | FBX UV 修复（V 轴翻转） | 招牌/菜单文字方向正确（`gallery/uvfix_evidence.jpg`） |
 | 官方白天外景对齐（逐区域校准，README §13.15） | 2026-11-27 交付帧（原生 1920）：吊篮 sat 0.351 vs 官方 0.376、glow 0.146 vs 0.120；median 0.382 vs 0.348、R/B 1.186 vs 0.978（暖偏为已知残差） |
 | 内景对齐（红墙/地板/中位亮度） | 旧 UV 基线：红墙 0.395 vs 官方 0.394，地板 -6%（rig 保留，UV 修复后待复核） |
@@ -241,14 +243,16 @@ mean 0.98× 官方、facade 1.54×、R/B 1.053 vs 1.019）是**镜像 UV 时代*
 ### 浏览器实时浏览（内外景合一）
 
 `bistro` 场景把 `BistroInterior.fbx` + `BistroExterior.fbx` 合并进同一 BVH
-（`Model::createCombined`，"窗户内外互通"）：从内景吧台机位**滚轮缩小**（dolly out）
-可穿过前窗走到街面，反向从街面**放大**可进入室内。白天外亮内暗时从街面看橱窗
-以玻璃反光为主，属物理正确行为。
+（`Model::createCombined`，"窗户内外互通"）。**默认入口是白天街面机位**（与
+`gallery/delivery_20261127.jpg` 同一套 daylight 构图）：WASD 走路、Q/E 升降
+（1.7m 步行高度可直接从右门扇走进餐厅），进门后室内自动提亮档生效；S 或转身
+往回走退回街面。白天外亮内暗时从街面看橱窗以玻璃反光为主，属物理正确行为。
 
 ```bash
 # 1) 渲染服务端（无需任何 env——bistro preset 自带标定 rig；从仓库根启动）。
-#    建议 RENDER_OIDN=1：精修终帧用 OIDN 降噪（质量更好），且自适应采样
-#    只在 OIDN 可用时启用（自适应+NL-means 统计塌陷的已知组合陷阱）。
+#    建议 RENDER_OIDN=1：拖动/中间/终帧预览都用 OIDN 强降噪（低 spp 可读性
+#    最好）且自适应采样只在 OIDN 可用时启用；没有 OIDN 会退化为完整
+#    NL-means（更软更慢）。
 RENDER_TOKEN=devtoken RENDER_OIDN=1 ./build/render_server 127.0.0.1 9151 &
 # 2) 静态页
 python3 -m http.server 8080 &
@@ -256,21 +260,44 @@ python3 -m http.server 8080 &
 xdg-open "http://127.0.0.1:8080/threejs/index.html?remote=http://127.0.0.1:9151&model=bistro&token=devtoken"
 ```
 
-交互：拖动=环视（拖动档 320×180@8spp 即时预览），停止=精修档 960×540@128spp+降噪；
-滚轮=沿视线进出（内↔外）。**室内自动提亮**：相机进入内景 FBX 包围盒（1.5m smoothstep
-过渡带）时显示曝光从 2.5 平滑升到 6.0（display-only，不重置累积），出门自动回落——
-`bistro` preset 携带该档参数，服务端经 session JSON 下发，客户端按相机位置逐帧混合。
+交互（第一人称，2026-12-05 起）：**左键拖动=视角**、**WASD=水平移动**
+（Shift 加速）、**Q/E=降/升**、**滚轮=FOV 变焦**（20°–90°，只改镜头不移动相机）；
+任何移动/视角/变焦都会走拖动档 320×180@8spp + 本地深度重投影，停手 =
+精修档 960×540@128spp+降噪。
+**步行入口**：门洞矩形（`bistro` preset 下发的 `entryMin/Max`，右门扇，
+下沿延伸到门底 0.4m）是前墙上唯一可穿越的开口；1.7m 步行高度可以直接走进门，
+其他位置的前墙按实心面处理——相机停在前墙外 0.35m 并沿墙滑动。
+**进门自动下沉**：从门洞上方（>1.75m）进入室内 AABB 时，相机自动缓降到 1.7m
+步行高度并把俯仰角抬平到约 -5°，下沉结束后自动补一次精修提交。
+**室内自动提亮**：以室内 FBX 包围盒为界，显示曝光在墙面**两侧各 1.5m** 内从室外 0.675
+smoothstep 升到室内 2.4（display-only，不重置累积），出门自动回落。服务端的光照 rig
+在同一个 ±1.5m 带内做标量融合（灯 emission 0.008↔1、indirect 0.63↔1、太阳强度
+15↔85）；**太阳方向**不做插值（否则阴影会扫过天空），仍在墙面处切换。`bistro` preset
+携带该档参数，服务端经 session JSON 下发，客户端按相机位置逐帧混合。
+
+**本地重投影（2026-12-03）**：移动/转视角时不再只显示糊 1.5–2px 的旧帧。服务端在每张预览旁下发
+`depthUrl` + 源相机姿态（16-bit 线性深度，≤320×240，`GET /api/renders/{id}/depth`，
+`application/octet-stream`）；浏览器把深度重建为世界空间网格，用当前第一人称
+相机以 60fps 本地重投影，停手后第一个 ≥8spp 的精修帧到达再切回远端图。交互源帧默认
+**300ms** 一帧（8spp 单 chunk，实际约 4–8spp）：连续 120ms 提交会把每块取消在 ~2spp，
+重投影会变成星点拖影；本地重投影负责跟手，因此源帧可以降到 ~3Hz 换取可用的样本量。
+**所有预览档都用 OIDN 强降噪**（2026-12-03 起，中间 chunk 不再用快速 1-pass 降噪），
+渐进链首块从 **8spp** 起步（2spp 在暗室内是纯萤火虫），所以收敛过程中的每一帧都
+可读；代价是编码变慢，960×540@128 完整链约 1 分钟级。`&warp=0` 可关闭重投影
+（回退旧的模糊帧，同时省掉深度下载）；`&dragMs=` / `&idleMs=` 仍可覆盖两档节奏。
+另：未指定 `?fov=` 时现在正确跟随 session preset（此前被 `Math.max(10, 0)` 钳成
+10°，Bistro 画面被放大约 4 倍）。
 **右上控制栈**：保存当前帧（无损 PNG）/ 回到标定机位（R）/ 实时统计面板（分辨率·有效
 spp·chunk 间隔·曝光·**收敛 ETA**）/ **首帧-当前帧 A/B 对比**（可拖分割线，看降噪+收敛
 前后差异）/ 全屏（F）/ 质量·曝光面板（精修分辨率四档即时切换 + 曝光滑条自动/手动）；
 键盘 1-4 切画质、H 隐藏 UI；断线显示错误卡片（引用 `./demo.sh`）。场景加载（~60s）
 有**真实分段进度**：引擎经 sceneProgress 钩子上报 parse/decode/geometry/materials/
 upload/sky 阶段，服务端限流广播 `scene-progress` 事件，前端按阶段权重映射进度条。
-所有设置同步进 URL（model/idleRes/exposure），画面可直接分享。相机参数可经 URL 覆盖：
-`&targetDist=12`（轨道目标距离，默认 4m 房间尺度）。场景注册表（`render_server.cpp`
-kModels）：`sphere-test` / `bistro-interior`（纯内景）/ `bistro`（内外合一 + kloppenheim
+所有设置同步进 URL（model/idleRes/exposure/fov），画面可直接分享。相机参数可经 URL 覆盖：
+`&cam=x,y,z`（初始位置）、`&fov=`（初始视场角）。场景注册表（`render_server.cpp`
+kModels）：`sphere-test` / `bistro-interior`（纯内景）/ `bistro`（内外合一 + qwantani
 白天 HDRI），设置面板内可切换。端到端验证脚本：`scripts/test_midmove_ab.py`（渲染中
-拖相机 A/B）、`scripts/e2e_bistro_combined.py`（内→外切换 + 自动提亮断言）、
+拖相机 A/B）、`scripts/e2e_bistro_combined.py`（外→内切换 + 自动提亮断言）、
 `scripts/e2e_p0_ui.py` / `scripts/e2e_p1_ui.py` / `scripts/e2e_p2_ui.py`
 （控制项交互验收；依赖同目录 `e2e_cdp_helper.py`）。
 
@@ -1403,6 +1430,72 @@ kernel 每像素循环内每 adaptiveCheck 个样本检查一次四个 AOV 亮�
 **顺带否决的微优化（留档）**：把 NEE 光源选择的两个 10 元素循环（原代码在每个 k 里完整重算，共 2×K×10 次除法）提出 k 循环、用局部数组缓存权重。实测 K=2 109.9s vs 109.5s（**无收益**：除法不在关键路径，且数组落入 local memory），并且重排后**不再逐位一致**（fast_math 的近似除法在缓存/重算两条路径上去舍入不同，p99 相对差 1.2e-7）——已整体回退。
 
 **剩余杠杆**：NEE 仍占 53% 内核时间，但 K 已到质量下限（再降到 1 等于关掉面积光 NEE，间接光方差与 MIS 行为都会变）。下一个可选大项仍是**阴影射线入波前队列**（预期 1.3–1.8×），但它 1.3–1.8× 的论据（"单次内联遍历比排队光线贵 5.7×"）来自一次未按光线数归一、未入库的插桩，**投入前必须先做最小探针**：只入队 + trace + resolve（不支持透明阴影），在 1920/16 上测内核时间，门禁 ≥1.25× 才继续。
+
+### 13.21 浏览器外景对齐交付帧 + WS 唤醒/会话回收 + 拖动回退（2026-12-03）
+
+**问题**：浏览器默认 `model=bistro`（内外景合并）的街景与 `delivery_wf_k2` 明显不同——灰、蓝、平。取证结论：
+
+1. `RENDER_CURVE` 是进程 env、编码时读取：合并场景沿用旧 S 曲线（0.4→0.27），交付帧用 daylight quantile 曲线（0.35→0.43）→ 浏览器中间调被压暗。
+2. `RENDER_SKY_TINT` 是加载期烘焙：合并场景为 `0.88 0.95 1.12`（蓝），交付为中性 `0.95 0.98 1.00` → 阴影偏冷。
+3. `kCombinedRig` 没设 `RENDER_BLOOM=0`，阳光街面触发 bloom 阈值 → 整帧雾化。
+4. `kCombinedStreetRig` 停留在 2026-11-21：SUN_INT 18（交付 14）、无 INDIRECT_SCALE（实际 1.0，交付 0.52）、WB 0.55、SAT 2.0、SPLIT_COOL 0.07。
+5. 交付的 `AO_STRENGTH=0.50 / AO_RES_SCALE=1`、denoise detail 0、MENU/灯杆金属/植被 knobs 都只在 daylight 路径，合并场景缺失。
+
+**修改**（`src/scene_presets.h`）：共享 env（曲线/天空/AO/bloom/材质/植被）改为交付标定值；室外 profile 补齐所有 per-view 的 daylight 值（SUN_INT 14、INDIRECT 0.52、WB 0.5、SAT 1.8、SPLIT_COOL 0、BLOOM 0）。`LOD_SCALE=0.75` 保留（540p 预览清晰度取舍）。灯罩 amber 烘焙与 `INTERIOR_BLOCKER` 有意不引入（合并场景有真实内景、灯具是内景主光）。
+
+**实测（browser 977×540 / 128spp / OIDN，服务端 `/image`）**：
+
+| 指标 | 参考 delivery_wf_k2 | 浏览器合并场景 | 差 |
+|---|---:|---:|---:|
+| global median | 0.3616 | **0.3631** | +0.4% |
+| global mean | 0.4152 | 0.3934 | −5.2% |
+| p10 / p25 / p75 | 0.0833 / 0.1976 / 0.5962 | 0.0787 / 0.1833 / 0.5653 | −5.5% / −7.2% / −5.2% |
+| 阴影<0.1 R/B | 1.223 | 1.100 | 不再偏蓝 |
+
+对照：独立外景同机位 977×540 控制帧 median 0.3525、cobbleFg −0.3%，说明**合并场景剩余的 −13% 前景卵石亮度来自模型/材质合并（合并 FBX 的纹理/材质路径），不是显示 rig**。窗后真实内景、灯罩未 amber 化、LOD 0.75 是保留差异。
+
+**WS / 会话**：
+
+- `EventChannel` 增加 self-pipe，WS 线程由 200ms `SO_RCVTIMEO` 轮询改为 `poll(client, wakeFd)` + 25s keep-alive ping；实测预览事件到达浏览器 **1–2ms**（旧上限 200ms）。
+- session GC 时先 `channel->close()` 再删除，WS 主动发 Close；新增 `POST /api/sessions/{id}/close`，页面 `pagehide` 用 `sendBeacon` 释放（实测 `RENDER_SESSION_TTL=8` 下 9.8s 收到 Close；关页后 session 立即 404）。
+- 客户端 `postJson` 检查 HTTP 状态，提交遇 404 自动重建 session；保存按钮在链终帧前不再请求 `/image`。E2E：刷新 → 服务端删 session → 客户端自动重建（s-2→s-3）。
+
+**拖动**：单层深度网格在快速甩动时必然拉长。现在 `tickWarp` 每帧比较源帧与当前相机，偏差 >0.35rad / >1.2m 或源帧 >2.5s 时回退到旧帧模糊（不做重投影）；背景补洞层透明度 0.45，降低 ghost。E2E：快速甩动 `warpActive=false`（无长条），慢速拖动 `warpBuilt 1→6` 且画面跟手。
+
+**室内**：新曲线抬中间调后，合并内景 960×540/128spp/曝光 2.4 中位亮度 **0.488**（p10 0.221 / p90 0.749 / blown 0.03%），不再需要提高 exposure tier（保持 2.4）。
+
+> **→ 13.22 更正了本节的底层归因**：服务器路径当时从未设置天空 CDF，Dd/Id 能量被重新分配；13.21 的 “median +0.4%” 是对错误能量分配的巧合补偿。13.22 修复后已重新标定。
+
+### 13.22 交付模式：浏览器终帧与 CLI 逐字节一致（2026-12-03）
+
+**根因（比 13.21 的曲线/天空差异更底层）**：`RenderServer::makeRenderArgs` 只填了 camera/spp/sun/physical，**从未设置 `args.skyCDF / skyCDFSum / skyWidth / skyHeight`**（console 在 `console.cpp` 里设置）。波前着色器的天空 NEE/MIS 因此走 null-CDF 分支：同样的 320×180/32spp 对照，服务器 Dd=0.080 / Id=0.196，CLI Dd=0.160 / Id=0.082（Dd 恰好 0.5×、Id 2.4×），合成后经 AO（只作用于间接）与降噪，整帧明显偏暗。另：`encodePreview` 只填 `channels.finalColor`，没有填 split AOV / baseColor / emission，而 CLI 的 `postProcess` 会消费它们。
+
+**修复**：
+1. `makeRenderArgs` 从 `task.scene` 取天空 CDF 四件套。
+2. `encodePreview` 按 console 顺序填 `directDiffuse/directSpecular/indirectDiffuse/indirectSpecular/baseColor/emission`。
+3. **交付模式**（`RENDER_SHOWCASE_MODEL=bistro-delivery`）：
+   - 新增 `bistro-delivery` 场景 = 独立 `BistroExterior.fbx` + qwantani，preset `daylight`；放在 `bistro` 之前，默认启动顺序仍以 kCombinedRig 收尾。
+   - `run()` 只安装 showcase 场景的 rig（否则天空/灯具加载期烘焙只能有一个）；`createSession` 拒绝其他场景并返回 `showcaseModel`，客户端自动切换。
+   - `POST /api/sessions/{id}/home` 恢复服务端保存的**精确 preset 相机/显示值**（不是 JSON 往返后的浮点），并 bump generation。
+   - 交付请求带 `fidelity=1, denoiseQuality=2`：编码用 CLI 的降噪质量 2 + 自适应**有效平均 spp**（`getLastGpuAvgSpp()`），而不是 2048 预算。
+   - 交付模式的默认渲染超时 4h（2048spp 单 chunk），`RENDER_RENDER_TIMEOUT` 仍可覆盖。
+   - 客户端：`?model=bistro` → 409 自动切 `bistro-delivery`，隐藏场景切换器，面板出现“交付帧 2048spp”；点击后锁相机、走 `/home` + 1920×1061/2048spp/自适应/单 chunk，完成后自动下载 `/image`。`pagehide` 仍会释放 session。
+
+**逐字节验证**：服务器交付渲染 977×540 / 128spp / maxDepth 6 / adaptive 48-8-0.02 / OIDN / fidelity 与 CLI 同配置控制帧 **md5 完全相同**（`5c728c9d4599df9ce1c19332603e2798`）；AOV Dd/Ds/Id/Is 均值逐项相等（320×180/32spp 无降噪对照，PNG MAD=0）。
+
+**完整 1920×1061 / 2048spp 实测**（2011s 渲染 + 编码，`sort/matbatch=1`；未开排序时 2426s）：与 `delivery_wf_k2` 静态帧**统计一致但不是 md5**——median 92.754 vs 92.764、mean 105.890 vs 105.894、平均绝对差 **0.175 LSB**、>2 LSB 像素 0.75%、max 75；`ADAPTSTAT avg=2007.7` 与 DENOISE 行完全相同，但 earlyStop 41433 vs 41438：**5 个像素在 2048spp 自适应阈值上做了不同早停**，OIDN 再把这点差异扩散到邻域。根因是自适应早停对浮点/调度极敏感，不是 rig/场景/编码差异。若必须逐字节，交付模式需要改为调用 CLI 二进制（或把自适应早停做成确定性）。当前“统计一致”已满足观感/验收口径。
+
+**合并场景重新标定（修复后）**：天空 CDF 修好后合并外景被正确计算，原来的 0.65/14/0.52 读数为 median 0.325（参考 0.362），所以 `kCombinedStreetRig` 改为 SUN_INT=15、INDIRECT_SCALE=0.63，`bistro` preset 曝光 0.675。977×540/128spp 实测：median **0.380 vs 0.362（+5.1%）**、mean 0.411 vs 0.415（−1.0%）、p25 0.192 vs 0.198、p75 0.582 vs 0.596、cobbleFg −4.4%、awning −3.9%、facade +5.2%、阴影 R/B 1.21 vs 1.22。交付模式（`daylight` preset）不受这些合并场景参数影响，仍是 0.65/14/0.52。
+
+**室内（修复后）**：合并内景 960×540/128spp/曝光 2.4 中位 **0.427**（p10 0.109 / p90 0.565 / blown 0.12%），仍在 0.35–0.50 目标内。天空 CDF 修好后室内不再被错误的天空采样额外提亮（修复前 0.488），曝光档保持 2.4。
+
+**启动方式**：
+```
+env -u LD_LIBRARY_PATH RENDER_TOKEN=devtoken RENDER_SHOWCASE_MODEL=bistro-delivery \
+  ./build/render_server 127.0.0.1 9151
+# 打开 threejs/index.html?token=devtoken —— 会自动切到 bistro-delivery
+```
+默认（不设置 `RENDER_SHOWCASE_MODEL`）= 原合并内外景浏览模式。
 
 ## 许可证
 

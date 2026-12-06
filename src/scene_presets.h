@@ -90,18 +90,23 @@ inline const char* const kInteriorRig[] = {
     nullptr,
 };
 
-// Combined interior+exterior bistro rig (web viewer + gallery). The interior
-// keeps the calibrated delta sun through the windows + fixture gain; the
-// exterior view gets the daylight calibration baseline (pre-UV rig, README
-// 13.6/13.13): real-daylight qwantani sky (cool window counterlight — the
-// physical fix for the warm wash), ACES shoulder (the tanh clip deliberately
-// keeps blown highlights warm, which turned the whole street frame orange at
-// exposure 2.5), gray-world WB, display saturation, sun-keyed split-tone,
-// midtone curve, AO. The v11 band LUT was fitted on mirrored FBX UVs and was
-// removed 2026-11-25.
-// Deliberately NOT inherited from kDaylightRig: RENDER_INDIRECT_SCALE
-// (0.48 would gut the interior's bounce-dominated lighting),
-// RENDER_EMISSION_SCALE=0.008 (would kill the interior fixtures).
+// Combined interior+exterior bistro rig (web viewer + gallery).
+//
+// 2026-12-03: the SHARED (process-env) knobs below now carry the daylight
+// delivery calibration (kDaylightRig), because the browser exterior must
+// match output_gpu/delivery_wf_k2/render_20261201_223823.png. Encode-time
+// knobs (CURVE / AO* / BLOOM) and load-time knobs (SKY_TINT, MENU glass,
+// streetlight metal, foliage) are process-global and cannot switch per
+// view, so this list is the one place they are set. The exterior's
+// per-view profile (kCombinedStreetRig) overrides everything RenderConfig
+// can carry (sun/indirect/emission/WB/sat/split/mip/aniso/lod/bloom).
+//
+// The interior keeps its calibrated delta sun through the windows + fixture
+// gain; per-view it is driven by this list (indoor profile) and the client's
+// indoor exposure tier. Deliberately NOT inherited from kDaylightRig:
+// RENDER_INTERIOR_BLOCKER (the combined scene has a real interior behind the
+// windows) and RENDER_LAMP_TINT/GAIN (load-time bake; the fixtures are the
+// interior's main light — the street's EMISSION_SCALE=0.008 dims them).
 inline const char* const kCombinedRig[] = {
     "RENDER_SUN_AZ=90",
     "RENDER_SUN_EL=12",
@@ -109,10 +114,11 @@ inline const char* const kCombinedRig[] = {
     "RENDER_SUN_TINT=1.03 0.85 0.70",
     "RENDER_FIXTURE_GAIN=2.0",
     "RENDER_SKY_SCALE=2.3",
-    // Load-time sky bake is shared by both profiles (resident scene):
-    // the street-calibrated tint (grid round 2) — the interior's cool
-    // window counterlight barely notices the 0.05/0.10 shift.
-    "RENDER_SKY_TINT=0.88 0.95 1.12",
+    // Neutral daylight sky tint (was the blue street push 0.88/0.95/1.12):
+    // the delivery path measured B/G 0.98 with neutral vs 1.07 (blue
+    // shadows) with the old push. Load-time bake, shared by both views;
+    // the interior's cool window counterlight barely notices.
+    "RENDER_SKY_TINT=0.95 0.98 1.00",
     "RENDER_SKY_HORIZON=0.5",
     "RENDER_SKY_HTRANS=0.6",
     "RENDER_SKY_FOCUS_DIM=0.999",
@@ -122,9 +128,18 @@ inline const char* const kCombinedRig[] = {
     "RENDER_SATURATION=1.8",
     "RENDER_SPLIT_KEY=sun",
     "RENDER_SPLIT_WARM=0.08",
-    "RENDER_SPLIT_COOL=0.07",
-    "RENDER_CURVE=0,0 0.1,0.06 0.2,0.13 0.3,0.20 0.4,0.27 0.55,0.50 0.66,0.74 0.85,0.88 1,0.96",
+    "RENDER_SPLIT_COOL=0",
+    // Delivery luma curve (quantile transport, README 13.16): lifts the
+    // midtones the old combined S-curve crushed (0.4->0.27). Shared env.
+    "RENDER_CURVE=0,0 0.08,0.03986 0.16,0.11298 0.25,0.28563 0.35,0.42959 0.5,0.50911 0.65,0.6063 0.8,0.89069 1,1",
     "RENDER_AO=1",
+    // Delivery shadow fill: AO strength 0.50 and radius scaled to the
+    // 480p-calibrated world footprint (README 13.15). Both encode-time env.
+    "RENDER_AO_STRENGTH=0.50",
+    "RENDER_AO_RES_SCALE=1",
+    // Delivery look: bloom off (the Clum>=1 threshold fires on the sunlit
+    // street and the multi-scale glow washed the frame).
+    "RENDER_BLOOM=0",
     // P0 texture clarity: analytic-LOD trilinear mips + 4-tap anisotropic
     // filtering along the coarse axis (street floor HF 0.26 -> 0.33 of the
     // official plate; facade/awning unchanged). Off = byte-identical legacy.
@@ -136,15 +151,32 @@ inline const char* const kCombinedRig[] = {
     "RENDER_LOD_SCALE=0.75",
     "RENDER_DENOISE=1",
     "RENDER_OIDN=1",
-    // Multi-scale albedo-guided detail transfer (Laplacian 3/7/15 px).
-    // Gain 2.0 measured +2 HF points over off at 512spp (the old single
-    // 3x3 knob was dead weight: +1.7% for a 67% gain increase). The
-    // reference HF contains substantial MC noise, so the true texture
-    // loss is milder than the raw 0.52x ratio suggests.
-    "RENDER_DENOISE_DETAIL=2.0",
+    // Delivery detail transfer is OFF (the 2.0 gain over-sharpened the
+    // shadowed cobbles/facade vs the official plate, README 13.16). Keeps
+    // the browser preview consistent with the delivery frame.
+    "RENDER_DENOISE_DETAIL=0",
     "RENDER_DENOISE_DETAIL_SCALES=3",
     "RENDER_DENOISE_DETAIL_DECAY=0.7",
     "RENDER_DENOISE_NOISE_TARGET=0.12",
+    // Delivery material fixes (load-time factor bakes + encode-time metal
+    // knob). These materials only exist on the exterior street; the combined
+    // interior is unaffected in practice.
+    "RENDER_MENU_GLASS_SPEC=0.3",
+    "RENDER_MENU_GLASS_OPACITY=0.99",
+    "RENDER_MENU_SIGN_INDIRECT_SCALE=0.55",
+    "RENDER_STREETLIGHT_METAL_GAIN=0.57",
+    "RENDER_STREETLIGHT_METAL_TINT=1.02 0.96 0.86",
+    "RENDER_METAL_INDIRECT_SCALE=0.72",
+    // Foliage P0/P1: per-pixel leaf albedo transform + coverage-aware
+    // transmission (the leaf cards' material factor is white, so a
+    // factor-side scale is a no-op). Same values as the delivery rig.
+    "RENDER_FOLIAGE_ALBEDO=0.45",
+    "RENDER_FOLIAGE_SAT=1.30",
+    "RENDER_FOLIAGE_TINT=0.90 0.97 1.08",
+    "RENDER_LEAF_TRANSMISSION=0.20",
+    "RENDER_FOLIAGE_NORMAL_BEND=0.25",
+    "RENDER_FOLIAGE_ROUGH_MIN=0.55",
+    "RENDER_FOLIAGE_SPEC=0.50",
     "RENDER_ADAPTIVE_SPP=1",
     "RENDER_ADAPTIVE_MIN=48",
     "RENDER_ADAPTIVE_THRESH=0.02",
@@ -154,34 +186,38 @@ inline const char* const kCombinedRig[] = {
 
 // Outdoor (street) profile for the combined bistro preset — parsed into a
 // RigProfile and delivered per render via the task data channel (never via
-// setenv). Only the keys that DIFFER from the indoor rig or must be
-// explicitly present are listed; load-time knobs (SKY_*, FIXTURE_GAIN) and
-// the shared process knobs (TONEMAP/CURVE/AO/OIDN/ADAPTIVE) stay in
-// kCombinedRig. Calibrated 2026-11-21 as the pre-UV-fix baseline: the high
-// warm sun replaces the interior's low window raker, fixtures go nearly off,
-// and bounce is suppressed. The v11 band LUT was removed 2026-11-25 — it was
-// fitted against renders with mirrored FBX UVs and must be re-fitted on the
-// fixed path. The sun/emission/WB/sat/split values below are retained as the
-// starting point; without the LUT the street reads darker/cooler.
+// setenv). This is the per-view subset of the daylight delivery rig
+// (kDaylightRig): sun/indirect/emission/WB/saturation/split/bloom plus the
+// texture-filter knobs. Shared encode/load-time knobs (CURVE, AO*, SKY_*,
+// foliage, MENU/metal) live in kCombinedRig because they are process-global.
+// Calibrated 2026-12-03 against output_gpu/delivery_wf_k2.
 inline const char* const kCombinedStreetRig[] = {
     "RENDER_SUN_AZ=-50",
     "RENDER_SUN_EL=55",
-    "RENDER_SUN_INT=18",
+    // 2026-12-03 recalibration AFTER the server sky-CDF fix: the combined
+    // BVH (interior shell included) has more occluders than the standalone
+    // delivery scene, so the same daylight values read ~10% darker. A/B:
+    // (sun14/ind0.52/exp0.65) median 0.325; (16/0.75/0.70) 0.424; the
+    // installed (15/0.63/0.675) lands on the delivery 0.362. The delivery
+    // mode itself keeps kDaylightRig's 14/0.52/0.65 and is byte-identical
+    // to the CLI.
+    "RENDER_SUN_INT=15",
     "RENDER_EMISSION_SCALE=0.008",
-    // NB: no RENDER_INDIRECT_SCALE here. The street calibration (grid
-    // rounds 1-3, street_final) ran while the server silently ignored the
-    // knob — its EFFECTIVE value was 1.0. Applying the recorded 0.35 for
-    // real over-cools the frame (B:G 1.55). Keep the calibrated 1.0.
-    "RENDER_WB_STRENGTH=0.55",
-    "RENDER_SATURATION=2.0",
+    "RENDER_INDIRECT_SCALE=0.63",
+    "RENDER_WB_STRENGTH=0.5",
+    "RENDER_SATURATION=1.8",
     "RENDER_SPLIT_KEY=sun",
     "RENDER_SPLIT_WARM=0.08",
-    "RENDER_SPLIT_COOL=0.07",
+    "RENDER_SPLIT_COOL=0",
+    // Street lamps off in daylight; the delivery frame disables bloom.
+    "RENDER_BLOOM=0",
     // P0 texture clarity — MUST be repeated here: the outdoor profile is a
     // self-contained parse (the task carries only its keys), and the street
     // is exactly the view whose grazing floor needs the aniso mips.
     "RENDER_MIPMAP=1",
     "RENDER_ANISO=4",
+    // Viewer-tier LOD bias (delivery uses the default 1.0 at 1920). Keep
+    // 0.75 for the 540-960p browser so the floor/Vespa do not soften.
     "RENDER_LOD_SCALE=0.75",
     nullptr,
 };
@@ -474,29 +510,35 @@ inline bool findScenePreset(const std::string& name, ScenePreset& out) {
         // the old kloppenheim sunset sky + tanh shoulder at exposure 2.5/6.0
         // pushed the street frame into a full orange cast (median R:G 1.53
         // vs official 1.01). Outdoor exposure
-        // matches the standalone `daylight` preset (0.70); the indoor tier
+        // matches the standalone `daylight` preset (0.65); the indoor tier
         // is calibrated against the interior delivery median.
-        out.camera.position  = float3(-0.833f, 3.099f, -1.471f);
-        out.camera.direction = float3(0.993846f, -0.104828f, -0.0358017f);
-        out.camera.up        = float3(0.104761f, 0.99449f, -0.00377383f);
-        out.camera.fov       = 40.5f;
+        // Default browser entry = the daylight STREET pose (same as the
+        // `daylight` preset): the showcase opens on the exterior; wheel-zoom
+        // in through the front windows to the interior, where the client's
+        // indoor auto-exposure tier blends up (2.4) and the server switches
+        // to kCombinedRig.
+        out.camera.position  = float3(-23.011794f, 6.429860f, -0.190645f);
+        out.camera.direction = float3(0.965115f, -0.260518f, 0.026140f);
+        out.camera.up        = float3(0.0f, 1.0f, 0.0f);
+        out.camera.fov       = 37.8505f;
         out.spp = 320; out.width = 1920; out.height = 1080;
-        // exposure = the OUTDOOR (street) delivery value from the 2026-11-21
-        // grid calibration; the indoor view uses the indoorExposure tier.
-        // The server picks per camera position when no explicit exposure is
-        // sent (the browser client always sends its blended tier value).
-        out.exposure = 0.65f;
+        // exposure = the OUTDOOR (street) value. The standalone delivery
+        // uses 0.65; the combined viewer gets 0.675 to compensate for the
+        // extra interior-shell occlusion (see kCombinedStreetRig). The
+        // indoor tier below is independent of this base.
+        out.exposure = 0.675f;
         out.modelFbx = "BistroInterior.fbx + BistroExterior.fbx (combined)";
         out.skyFile  = "models/Bistro_v5_2/qwantani_azm55_4k.hdr";
-        out.note     = "combined in+out bistro (position-aware daylight rigs)";
+        out.note     = "combined in+out bistro (daylight street default; wheel in for the auto-exposed interior)";
         out.rigEnv   = kCombinedRig;
         out.rigEnvOutdoor = kCombinedStreetRig;
         // Indoor auto-exposure tier: the exterior shell blocks the calibrated
-        // low sun, so the room reads darker than the pure interior. When the
-        // camera is inside the interior FBX's bounds (measured at load:
-        // min=(-2.06,0.23,-13.94) max=(13.56,7.51,5.47)) the client blends
-        // the display exposure up to the tier value with a 1.5m smoothstep
-        // through the windows; outside stays at the outdoor exposure.
+        // low sun, so the room reads darker than the pure interior. The
+        // client uses the interior FBX's bounds (measured at load:
+        // min=(-2.06,0.23,-13.94) max=(13.56,7.51,5.47)) as a signed-distance
+        // band: the display exposure blends 0.675 -> 2.4 over 1.5 m on EACH
+        // side of the wall, so the street does not brighten before the window
+        // and the room reaches full exposure 1.5 m inside.
         // Calibrated 2026-11-21 with the daylight rig: indoor tier 2.4 hits
         // median luma 0.433 (official interior ~0.45); outdoor 0.30 keeps the
         // street at median luma ~0.30 without clipping (the rig's low interior
@@ -506,6 +548,16 @@ inline bool findScenePreset(const std::string& name, ScenePreset& out) {
         out.indoorMin[0] = -2.06f; out.indoorMin[1] = 0.23f; out.indoorMin[2] = -13.94f;
         out.indoorMax[0] = 13.56f; out.indoorMax[1] = 7.51f; out.indoorMax[2] = 5.47f;
         out.indoorMargin = 1.5f;
+        // Walk-in aperture = the RIGHT door leaf (the left leaf is a solid
+        // panel). 2026-12-05 probed the door from inside-out / outside
+        // close-up renders: right leaf glass z -1.77..-0.76, y 1.84..2.93
+        // (facade x ~-2.35). The FIRST-PERSON viewer walks at eye height
+        // (1.7 m), so the aperture is extended down to the door bottom
+        // (y 0.40) — walking through a door at eye level is expected; the
+        // 0.35 m inset in z keeps the rail clear of the meeting stile and
+        // the diagonal muntins.
+        out.entryMin[0] = -2.55f; out.entryMin[1] = 0.40f; out.entryMin[2] = -1.10f;
+        out.entryMax[0] = -1.20f; out.entryMax[1] = 2.75f; out.entryMax[2] = -0.86f;
         return true;
     }
     if (name == "counter") {
