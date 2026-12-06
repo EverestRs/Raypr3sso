@@ -20,8 +20,10 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 using http::headerValue;
 using http::httpResponse;
@@ -47,6 +49,15 @@ std::string stateName(RenderJobState state) {
     return "unknown";
 }
 
+// Delivery mode (design: browser final = static delivery): when set, the
+// server installs ONLY this model's preset rig at startup and rejects other
+// scenes. The standalone exterior has to run under kDaylightRig; sharing a
+// process with the combined rig would silently change its sun/lamps/sky.
+std::string showcaseModelId() {
+    if (const char* s = std::getenv("RENDER_SHOWCASE_MODEL")) return s;
+    return {};
+}
+
 // ---- Model whitelist (design 13) ----
 // Clients can only request these ids; folder paths are relative to the
 // server's working directory (start it from the repository root).
@@ -63,6 +74,11 @@ struct ModelSpec {
 const ModelSpec kModels[] = {
     {"sphere-test",     "ball",     true,  "",                   "",                   "", ""},
     {"bistro-interior", "interior", false, "models/Bistro_v5_2", "BistroInterior.fbx", "", "null"},
+    // Standalone daylight exterior = the static delivery scene. Kept BEFORE
+    // `bistro` so the default (unset RENDER_SHOWCASE_MODEL) startup rig loop
+    // still ends on kCombinedRig and the combined viewer is unchanged.
+    {"bistro-delivery", "daylight", false, "models/Bistro_v5_2", "BistroExterior.fbx",
+     "", "models/Bistro_v5_2/qwantani_azm55_4k.hdr"},
     {"bistro",          "bistro",   false, "models/Bistro_v5_2", "BistroInterior.fbx",
      "BistroExterior.fbx", "models/Bistro_v5_2/qwantani_azm55_4k.hdr"},
 };
@@ -77,7 +93,7 @@ const ModelSpec* findModelSpec(const std::string& id) {
 std::string eventJson(const std::string& type, const std::string& renderId,
                       const std::string& sessionId, uint64_t generation,
                       int sample, int budget, double avgSpp, uint64_t sequence,
-                      int width, int height) {
+                      int width, int height, const std::string& extras = {}) {
     std::ostringstream e;
     e << "{\"type\":\"" << jsonEscape(type) << "\"";
     if (!renderId.empty()) e << ",\"renderId\":\"" << jsonEscape(renderId) << "\"";
@@ -91,6 +107,7 @@ std::string eventJson(const std::string& type, const std::string& renderId,
         e << ",\"previewUrl\":\"" << jsonEscape("/api/renders/" + renderId +
                                                "/preview?seq=" + std::to_string(sequence))
           << "\"";
+    if (!extras.empty()) e << ',' << extras;
     e << "}";
     return e.str();
 }
@@ -132,7 +149,128 @@ void dumpRadiance(const std::string& dir, const std::string& tag,
     }
 }
 
+// ---- Browser local reprojection depth (design: local preview) ----
+// Build a 16-bit little-endian linear view depth map from the accumulated
+// first-hit positions, sampled on a grid capped to [maxW x maxH] (aspect
+// preserved). q/65535 * scale = metres along the camera forward axis; q = 0
+// means sky / no hit. The camera is the pose the accumulation was rendered
+// with, and the browser needs it to rebuild world-space vertices.
+void buildDepthMap(const std::vector<PerPixelData>& output, int width, int height,
+                   const Camera& camera, int maxW, int maxH,
+                   std::vector<unsigned char>& bytes, int& outWidth, int& outHeight,
+                   float& scale) {
+    const double s = std::min(1.0, std::min(double(maxW) / std::max(1, width),
+                                            double(maxH) / std::max(1, height)));
+    outWidth = std::max(1, int(std::lround(width * s)));
+    outHeight = std::max(1, int(std::lround(height * s)));
+    scale = 128.0f;  // metres; covers the combined Bistro bounds, ~2mm steps
+    bytes.assign(size_t(outWidth) * size_t(outHeight) * 2, 0);
+    const glm::vec3 origin(camera.position.x, camera.position.y, camera.position.z);
+    const glm::vec3 forward = glm::normalize(glm::vec3(
+        camera.direction.x, camera.direction.y, camera.direction.z));
+    for (int y = 0; y < outHeight; ++y) {
+        const int sy = std::min(height - 1, int((y + 0.5) * height / outHeight));
+        for (int x = 0; x < outWidth; ++x) {
+            const int sx = std::min(width - 1, int((x + 0.5) * width / outWidth));
+            const PerPixelData& p = output[size_t(sy) * width + sx];
+            if (!std::isfinite(p.normal.x) || !std::isfinite(p.normal.y) ||
+                !std::isfinite(p.normal.z) || !std::isfinite(p.position.x) ||
+                !std::isfinite(p.position.y) || !std::isfinite(p.position.z))
+                continue;
+            const glm::vec3 n(p.normal.x, p.normal.y, p.normal.z);
+            if (glm::dot(n, n) < 1e-4f) continue;   // sky / no first hit
+            const glm::vec3 pos(p.position.x, p.position.y, p.position.z);
+            const float z = glm::dot(pos - origin, forward);
+            if (!(z > 1e-3f) || !std::isfinite(z)) continue;
+            const float q = std::min(1.0f, z / scale);
+            const uint16_t v = uint16_t(q * 65535.0f + 0.5f);
+            const size_t o = (size_t(y) * outWidth + x) * 2;
+            bytes[o] = uint8_t(v & 0xff);
+            bytes[o + 1] = uint8_t(v >> 8);
+        }
+    }
+}
+
+// Extras attached to preview events: the source camera pose + depth map
+// descriptor. The browser uses them for local reprojection; older clients
+// simply ignore unknown fields.
+std::string previewExtras(const Camera& camera, const std::string& renderId,
+                          uint64_t sequence, int depthWidth, int depthHeight,
+                          float depthScale) {
+    std::ostringstream e;
+    e << "\"camera\":{\"position\":[" << camera.position.x << ','
+      << camera.position.y << ',' << camera.position.z
+      << "],\"direction\":[" << camera.direction.x << ','
+      << camera.direction.y << ',' << camera.direction.z
+      << "],\"up\":[" << camera.up.x << ',' << camera.up.y << ','
+      << camera.up.z << "],\"fov\":" << camera.fov << "}";
+    if (depthWidth > 0 && depthHeight > 0)
+        e << ",\"depthUrl\":\"/api/renders/" << renderId << "/depth?seq="
+          << sequence << "\",\"depthWidth\":" << depthWidth
+          << ",\"depthHeight\":" << depthHeight
+          << ",\"depthScale\":" << depthScale;
+    return e.str();
+}
+
 } // namespace
+
+// ---- EventChannel self-pipe (design 8 latency fix) ----
+// The WebSocket thread blocks in poll() on this pipe, so an event published
+// by the GPU worker wakes it immediately instead of waiting for a receive
+// timeout tick. A failed pipe degrades to timed polling (waitFd() = -1).
+RenderServer::EventChannel::EventChannel() {
+    int fds[2];
+    if (pipe(fds) == 0) {
+        wakeRead = fds[0];
+        wakeWrite = fds[1];
+        fcntl(wakeRead, F_SETFL, fcntl(wakeRead, F_GETFL, 0) | O_NONBLOCK);
+        fcntl(wakeWrite, F_SETFL, fcntl(wakeWrite, F_GETFL, 0) | O_NONBLOCK);
+        fcntl(wakeRead, F_SETFD, FD_CLOEXEC);
+        fcntl(wakeWrite, F_SETFD, FD_CLOEXEC);
+    }
+}
+
+RenderServer::EventChannel::~EventChannel() {
+    if (wakeRead >= 0) ::close(wakeRead);
+    if (wakeWrite >= 0) ::close(wakeWrite);
+}
+
+void RenderServer::EventChannel::push(std::string event) {
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (closed) return;
+        if (queue.size() >= kMaxEvents) queue.pop_front();
+        queue.push_back(std::move(event));
+    }
+    if (wakeWrite >= 0) {
+        const char byte = 1;
+        ssize_t ignored = ::write(wakeWrite, &byte, 1);
+        (void)ignored;   // EAGAIN = wake already pending, fine
+    }
+}
+
+void RenderServer::EventChannel::close() {
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        closed = true;
+    }
+    if (wakeWrite >= 0) {
+        const char byte = 1;
+        ssize_t ignored = ::write(wakeWrite, &byte, 1);
+        (void)ignored;
+    }
+}
+
+bool RenderServer::EventChannel::isClosed() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return closed;
+}
+
+void RenderServer::EventChannel::drainWake() {
+    if (wakeRead < 0) return;
+    char buffer[64];
+    while (::read(wakeRead, buffer, sizeof(buffer)) > 0) {}
+}
 
 RenderServer::RenderServer(std::string bindAddress, uint16_t port, std::string token)
     : bindAddress_(std::move(bindAddress)), port_(port), token_(std::move(token)) {
@@ -174,6 +312,20 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
         status = 400;
         return R"({"error":"unknown_model"})";
     }
+    // Delivery mode: only the configured showcase scene may be created (its
+    // preset rig is the only one installed in this process). In the default
+    // mode the delivery scene is rejected — it would load under the combined
+    // rig and not match the static frame.
+    const std::string showcase = showcaseModelId();
+    if (!showcase.empty() && modelId != showcase) {
+        status = 409;
+        return "{\"error\":\"delivery_mode\",\"showcaseModel\":\"" +
+               jsonEscape(showcase) + "\"}";
+    }
+    if (showcase.empty() && modelId == "bistro-delivery") {
+        status = 409;
+        return R"({"error":"delivery_mode_required"})";
+    }
     std::string presetName = spec->preset;
     jsonString(body, "preset", presetName);
     Camera camera;
@@ -181,6 +333,8 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
     float indoorExposure = 0.0f, indoorMargin = 1.5f;
     float indoorMin[3] = {0.0f, 0.0f, 0.0f};
     float indoorMax[3] = {0.0f, 0.0f, 0.0f};
+    float entryMin[3] = {0.0f, 0.0f, 0.0f};
+    float entryMax[3] = {0.0f, 0.0f, 0.0f};
     RigProfile indoorProf, outdoorProf;
     if (!presetName.empty()) {
         ScenePreset preset;
@@ -198,6 +352,8 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
         for (int a = 0; a < 3; ++a) {
             indoorMin[a] = preset.indoorMin[a];
             indoorMax[a] = preset.indoorMax[a];
+            entryMin[a] = preset.entryMin[a];
+            entryMax[a] = preset.entryMax[a];
         }
         indoorMargin = preset.indoorMargin;
         // Position-aware rig profiles: PURE DATA parsing of the rig lists
@@ -245,14 +401,18 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
     session.id = id;
     session.modelId = modelId;
     session.camera = camera;
+    session.homeCamera = camera;
     session.config.exposure = exposure;
     session.config.warmTint = warmTint;
     session.config.saturationBoost = saturationBoost;
+    session.homeConfig = session.config;   // exact preset display defaults
     session.indoorExposure = indoorExposure;
     session.indoorMargin = indoorMargin;
     for (int a = 0; a < 3; ++a) {
         session.indoorMin[a] = indoorMin[a];
         session.indoorMax[a] = indoorMax[a];
+        session.entryMin[a] = entryMin[a];
+        session.entryMax[a] = entryMax[a];
     }
     session.indoorProf = std::move(indoorProf);
     session.outdoorProf = std::move(outdoorProf);
@@ -262,8 +422,12 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
     sessions_.emplace(id, std::move(session));
 
     status = 201;
-    return "{\"sessionId\":\"" + id + "\",\"model\":\"" + modelId +
-           "\",\"state\":\"" + (ready ? "ready" : "loading") + "\"}";
+    std::string response = "{\"sessionId\":\"" + id + "\",\"model\":\"" + modelId +
+                           "\",\"state\":\"" + (ready ? "ready" : "loading") + "\"";
+    if (!showcase.empty())
+        response += ",\"showcaseModel\":\"" + jsonEscape(showcase) + "\"";
+    response += "}";
+    return response;
 }
 
 void RenderServer::publishEvent(const std::string& sessionId, const std::string& event) {
@@ -326,6 +490,9 @@ double RenderServer::renderTimeoutSeconds() const {
     static const double value = [] {
         if (const char* env = std::getenv("RENDER_RENDER_TIMEOUT"))
             return std::max(5.0, std::strtod(env, nullptr));
+        // Delivery frames are one 2048-spp chunk (measured 1928 s on an idle
+        // V100); the default 10 min would cancel them. The env still wins.
+        if (showcaseModelId() == "bistro-delivery") return 14400.0;
         return 600.0;
     }();
     return value;
@@ -378,6 +545,14 @@ void RenderServer::gcLoop() {
         scheduler_.submit(0, [this, expired](const RenderScheduler::Job&) {
             std::lock_guard<std::mutex> lock(mutex_);
             for (const auto& id : expired) {
+                auto sit = sessions_.find(id);
+                if (sit == sessions_.end()) continue;
+                // Wake every open WebSocket with a Close before the session
+                // disappears: otherwise the browser keeps a "connected" socket
+                // to a dead session and silently stops rendering (the P0
+                // session-freeze bug).
+                for (auto& weak : sit->second.eventChannels)
+                    if (auto channel = weak.lock()) channel->close();
                 if (sessions_.erase(id) > 0)
                     std::cerr << "gc: session " << id << " expired\n";
             }
@@ -531,6 +706,14 @@ std::string RenderServer::sessionStatus(const std::string& id, int& status) {
              << ",\"indoorMax\":[" << session.indoorMax[0] << ','
              << session.indoorMax[1] << ',' << session.indoorMax[2] << "]";
     }
+    // Walk-in entry aperture (door glass): the client rails the wheel dolly
+    // through it and treats it as the only hole in the front wall.
+    if (session.entryMin[0] != 0.0f || session.entryMax[0] != 0.0f) {
+        body << ",\"entryMin\":[" << session.entryMin[0] << ','
+             << session.entryMin[1] << ',' << session.entryMin[2] << "]"
+             << ",\"entryMax\":[" << session.entryMax[0] << ','
+             << session.entryMax[1] << ',' << session.entryMax[2] << "]";
+    }
     body << "}";
     return body.str();
 }
@@ -669,6 +852,11 @@ std::string RenderServer::parseRenderParams(const std::string& body, RenderParam
         p.neeK = std::min(8, std::max(1, int(value)));
     // 降噪（设计 9"必要时开启降噪"）：精修链开，拖动档保持原始快速帧。
     if (jsonNumber(body, "denoise", value)) p.denoise = value != 0.0f;
+    // Delivery fidelity: CLI denoise quality (2), effective adaptive spp, and
+    // the console's exact denoise path. Off by default (server preview = 3).
+    if (jsonNumber(body, "fidelity", value)) p.fidelity = value != 0.0f;
+    if (jsonNumber(body, "denoiseQuality", value))
+        p.denoiseQuality = std::min(3, std::max(1, int(value)));
     // 渐进链（批1）：几何 chunk 计划（2,4,8,16,...），首帧快、编码次数减半；
     // final chunk 用 OIDN-only 降噪 + 无损 PNG。显式 chunkSpp 优先生效。
     if (jsonNumber(body, "progressive", value)) p.progressive = value != 0.0f;
@@ -833,21 +1021,35 @@ RenderServer::ChunkTask RenderServer::buildChunkTaskLocked(const std::string& id
                                              SceneEntry& entry, const RenderParams& p,
                                              int effectiveNeeK, uint64_t generation,
                                              bool reencode) {
-    // Position-aware rig profile: pick by the EFFECTIVE camera position.
-    // indoor = inside the interior box grown by indoorMargin — the same box
-    // the client's exposure tier blends on. Pure data on the task channel;
-    // no setenv anywhere near this (HTTP thread).
-    const RigProfile* prof = nullptr;
-    if (session.outdoorProf.valid) {
+    // Position-aware rig: crossfade the outdoor/indoor profiles over the SAME
+    // ±indoorMargin signed-distance band the client uses for display exposure.
+    // A hard pick at the wall popped (lamps 0.008→1, indirect 0.63→1, sun
+    // 15→85 in one chunk); blending those scalars makes the hand-off
+    // continuous. The sun DIRECTION cannot be interpolated without sweeping
+    // its shadows across the sky, so it snaps at the band midpoint while the
+    // intensity is already halfway; everything energy-bearing is smooth.
+    float blend = 0.0f;              // 0 = outdoor profile, 1 = indoor profile
+    bool haveProfile = false;
+    if (session.outdoorProf.valid && session.indoorProf.valid) {
         const float3& pos = session.camera.position;
-        const float m = session.indoorMargin;
-        const bool indoor =
-            pos.x >= session.indoorMin[0] - m && pos.x <= session.indoorMax[0] + m &&
-            pos.y >= session.indoorMin[1] - m && pos.y <= session.indoorMax[1] + m &&
-            pos.z >= session.indoorMin[2] - m && pos.z <= session.indoorMax[2] + m;
-        prof = indoor ? &session.indoorProf : &session.outdoorProf;
-        session.activeOutdoor = !indoor;  // observability; crossing the
-        // boundary is a camera change, which already resets the accumulation
+        const float c[3] = {pos.x, pos.y, pos.z};
+        float over2 = 0.0f;
+        float inside = 1e30f;
+        for (int a = 0; a < 3; ++a) {
+            const float over = std::max(std::max(session.indoorMin[a] - c[a],
+                                                 c[a] - session.indoorMax[a]), 0.0f);
+            over2 += over * over;
+            inside = std::min(inside, std::min(c[a] - session.indoorMin[a],
+                                               session.indoorMax[a] - c[a]));
+        }
+        const float d = over2 > 0.0f ? std::sqrt(over2) : -std::max(0.0f, inside);
+        const float m = std::max(0.25f, session.indoorMargin);
+        const float u = std::min(1.0f, std::max(0.0f, (m - d) / (2.0f * m)));
+        blend = u * u * (3.0f - 2.0f * u);      // smoothstep, same as the client
+        haveProfile = true;
+        session.activeOutdoor = blend < 0.5f;   // observability
+        // Crossing the band is a camera move, which already resets the
+        // accumulation, so the blend never mixes two rigs in one result.
     }
     ChunkTask task;
     task.sessionId = id;
@@ -861,49 +1063,58 @@ RenderServer::ChunkTask RenderServer::buildChunkTaskLocked(const std::string& id
     task.spp = p.spp;
     task.progressive = p.progressive && p.chunkSpp == 0;
     task.chunkSpp = p.chunkSpp > 0 ? p.chunkSpp
-                  : task.progressive ? 2
+                  : task.progressive ? 8   // first preview already readable
                   : p.spp;
     task.maxDepth = p.maxDepth;
     task.baseSeed = p.baseSeed;
     task.neeK = effectiveNeeK;
     task.denoise = p.denoise;
+    task.fidelity = p.fidelity;
+    task.denoiseQuality = p.denoiseQuality;
     task.adaptiveMin = p.adaptiveMin;
     task.adaptiveCheck = p.adaptiveCheck;
     task.adaptiveThresh = p.adaptiveThresh;
     task.config = session.config;
     task.reencode = reencode;
-    if (prof) {
+    if (haveProfile) {
         task.hasProfile = true;
-        const RenderConfig& pc = prof->config;
-        task.config.emissionScale = pc.emissionScale;
-        task.config.indirectScale = pc.indirectScale;
-        task.config.wbStrength = pc.wbStrength;
-        task.config.splitKeySun = pc.splitKeySun;
-        task.config.splitWarm = pc.splitWarm;
-        task.config.splitCool = pc.splitCool;
-        task.config.gradeBands = pc.gradeBands;
-        task.config.useMipmaps = pc.useMipmaps;
-        task.config.anisoMax = pc.anisoMax;
-        task.config.lodScale = pc.lodScale;
+        const RenderConfig& out = session.outdoorProf.config;
+        const RenderConfig& in  = session.indoorProf.config;
+        auto mix = [blend](float a, float b) { return a + (b - a) * blend; };
+        task.config.emissionScale = mix(out.emissionScale, in.emissionScale);
+        task.config.indirectScale = mix(out.indirectScale, in.indirectScale);
+        task.config.wbStrength    = mix(out.wbStrength, in.wbStrength);
+        task.config.splitWarm     = mix(out.splitWarm, in.splitWarm);
+        task.config.splitCool     = mix(out.splitCool, in.splitCool);
+        task.config.anisoMax      = mix(out.anisoMax, in.anisoMax);
+        task.config.lodScale      = mix(out.lodScale, in.lodScale);
+        // Discrete fields: nearest side of the band.
+        const RenderConfig& near = blend < 0.5f ? out : in;
+        task.config.splitKeySun = near.splitKeySun;
+        task.config.gradeBands  = near.gradeBands;
+        task.config.useMipmaps  = near.useMipmaps;
         // Client-pinned saturation (slider) wins over the profile default.
         if (session.config.saturationBoost != 1.0f)
             task.config.saturationBoost = session.config.saturationBoost;
         else
-            task.config.saturationBoost = pc.saturationBoost;
-        // Sun: the client's explicit override (A3) wins; otherwise the
-        // profile arms it.
-        if (!session.config.sunHas && pc.sunHas) {
-            task.config.sunHas = true;
-            task.config.sunAz = pc.sunAz;
-            task.config.sunEl = pc.sunEl;
-            task.config.sunInt = pc.sunInt;
+            task.config.saturationBoost = mix(out.saturationBoost, in.saturationBoost);
+        // Sun: the client's explicit override (A3) wins; otherwise blend the
+        // intensity and snap the direction at the band midpoint.
+        if (!session.config.sunHas) {
+            const float sunInt = mix(out.sunHas ? out.sunInt : 0.0f,
+                                     in.sunHas ? in.sunInt : 0.0f);
+            task.config.sunHas = sunInt > 0.0f;
+            task.config.sunInt = sunInt;
+            task.config.sunAz = near.sunAz;
+            task.config.sunEl = near.sunEl;
         }
-        // Exposure default when the body sent none: the indoor tier value
-        // for the indoor profile, the outdoor base otherwise. (The browser
-        // client always sends its blended tier exposure, which wins here.)
-        if (p.exposure <= 0.0f)
-            task.config.exposure = (prof == &session.indoorProf && session.indoorExposure > 0.0f)
-                          ? session.indoorExposure : session.config.exposure;
+        // Exposure default when the body sent none: blend the tier as well.
+        if (p.exposure <= 0.0f) {
+            const float base = session.config.exposure;
+            const float indoor = session.indoorExposure > 0.0f
+                               ? session.indoorExposure : base;
+            task.config.exposure = base + (indoor - base) * blend;
+        }
     }
     return task;
 }
@@ -963,6 +1174,9 @@ void RenderServer::runRenderChunk(const ChunkTask& task, const RenderScheduler::
         job->progress().sample = accumulated;
         job->progress().sampleBudget = task.spp;
         job->progress().averageSpp = double(accumulated);
+        // Adaptive effective average (CLI parity): the delivery encode feeds
+        // this to the denoiser instead of the nominal budget.
+        const int effectiveSpp = std::max(1, int(std::llround(getLastGpuAvgSpp())));
 
         // 任务超时（设计 12/13）：链超过上限后不再续提交，状态记为 failed。
         if (chunkTimedOutLocked(task.renderId)) {
@@ -988,7 +1202,8 @@ void RenderServer::runRenderChunk(const ChunkTask& task, const RenderScheduler::
         // that 0-sample chunk is exactly one encode of the old accumulation.
         const bool productive = accumulated > startSample || task.reencode;
         if (productive)
-            enqueueEncode(makeEncodeJob(task, accumulated, std::move(output)));
+            enqueueEncode(makeEncodeJob(task, accumulated, effectiveSpp,
+                                        std::move(output)));
 
         advanceChunkChain(task, job, accumulated, startSample);
     } catch (...) {
@@ -1028,6 +1243,25 @@ GPURenderArgs RenderServer::makeRenderArgs(const ChunkTask& task, int startSampl
     args.maxDepth = task.maxDepth;
     args.baseSeed = task.baseSeed;
     args.neeK = task.neeK;
+    // Sky importance sampling + MIS PDF (CLI parity): without the CDF the
+    // wavefront shader samples the sky uniformly and the NEE/MIS weights
+    // change, which re-splits direct/indirect energy (measured: Dd 0.5x,
+    // Id 2.4x) and makes a "delivery" frame visibly darker after AO.
+    args.skyCDF = task.scene->skyCDF();
+    args.skyCDFSum = task.scene->skyCDFSum();
+    args.skyWidth = task.scene->skyWidth();
+    args.skyHeight = task.scene->skyHeight();
+    // Wavefront scheduling (CLI parity + speed): the console enables ray
+    // reordering and material-batched shading with RENDER_WAVEFRONT=1; the
+    // server used to leave both off, costing ~27% wall time and moving a few
+    // adaptive early-stop pixels on the full delivery frame. Env overrides
+    // remain for A/B diagnostics.
+    args.wfSortRays = 1;
+    args.wfMatBatch = 1;
+    if (const char* s = std::getenv("RENDER_WF_SORT"))
+        args.wfSortRays = s[0] != '0' ? 1 : 0;
+    if (const char* b = std::getenv("RENDER_WF_MATBATCH"))
+        args.wfMatBatch = b[0] != '0' ? 1 : 0;
     // 自适应逐像素采样（批2）：args.adaptive* 由 sanitize 在 wavefront
     // 入口校验（adaptiveMin < 每 chunk spp 时才真正启用）。
     // 已知组合陷阱：自适应收敛像素会把 NL-means 的 varMed/能量统计拖塌
@@ -1069,6 +1303,7 @@ bool RenderServer::chunkTimedOutLocked(const std::string& renderId) {
 }
 
 RenderServer::EncodeJob RenderServer::makeEncodeJob(const ChunkTask& task, int accumulated,
+                                      int effectiveSpp,
                                       std::vector<PerPixelData>&& output) {
     EncodeJob job;
     job.sessionId = task.sessionId;
@@ -1076,9 +1311,13 @@ RenderServer::EncodeJob RenderServer::makeEncodeJob(const ChunkTask& task, int a
     job.generation = task.generation;
     job.width = task.width;
     job.height = task.height;
+    job.camera = task.camera;
     job.spp = task.spp;
     job.accumulatedSpp = accumulated;
+    job.effectiveSpp = effectiveSpp;
     job.denoise = task.denoise;
+    job.fidelity = task.fidelity;
+    job.denoiseQuality = task.denoiseQuality;
     job.progressive = task.progressive;
     job.emitCompleted = accumulated >= task.spp || task.reencode;
     job.config = task.config;
@@ -1115,10 +1354,11 @@ void RenderServer::advanceChunkChain(const ChunkTask& task, const RenderSchedule
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = sessions_.find(task.sessionId);
         if (it != sessions_.end() && it->second.generation == task.generation) {
-            // Progressive plan (批1): double the chunk size — cumulative
-            // 2,6,14,30,62,126 → first preview lands fast and the encode
-            // count drops ~2x vs a fixed 8spp cadence. Sample seeds are
-            // absolute (design 5.4), so the plan never changes the image.
+            // Progressive plan: start at 8spp (the dim Bistro interior at
+            // 2spp was a firefly field) and grow toward 64 — cumulative
+            // 8,18,38,78,128, so the first preview is already readable and
+            // the encode count stays low. Sample seeds are absolute
+            // (design 5.4), so the plan never changes the image.
             ChunkTask next = task;
             if (next.progressive)
                 next.chunkSpp = std::max(2, std::min(
@@ -1141,16 +1381,21 @@ void RenderServer::advanceChunkChain(const ChunkTask& task, const RenderSchedule
 
 void RenderServer::encodePreview(const EncodeJob& job) {
     const int width = job.width, height = job.height;
-    // Progressive denoise quality (design 9/批1): intermediate chunks of a
-    // progressive chain encode quick (firefly clamp + ONE NL-means pass —
-    // the frames are transient and the 7-pass ladder is the single largest
-    // CPU item); the final chunk encodes OIDN-only quality 3 (RENDER_OIDN=1;
-    // without OIDN linked it degrades to full NL-means). Non-progressive
-    // renders keep quality 2 — the calibrated path.
+    // Strong denoise on EVERY preview (2026-12-03): OIDN quality 3 for
+    // drag / intermediate / final chunks alike (without OIDN it degrades to
+    // full NL-means). The old intermediate quality 1 left the 2–64spp frames
+    // as firefly fields for the entire chain — the browser showed a "black
+    // blob" until the final chunk. The extra CPU encode cost is absorbed by
+    // the dedicated encode thread while the GPU worker keeps rendering.
     const bool finalChunk = job.accumulatedSpp >= job.spp;
-    const int denoiseQuality = !job.denoise ? 0
-                             : job.progressive ? (finalChunk ? 3 : 1)
-                                                : 2;
+    // Fidelity = the CLI delivery path: denoise quality 2 and the adaptive
+    // EFFECTIVE average spp (the CLI feeds getLastGpuAvgSpp(), not the budget).
+    int denoiseQuality = !job.denoise ? 0
+                       : job.denoiseQuality > 0 ? job.denoiseQuality : 3;
+    if (job.fidelity && job.denoise && job.denoiseQuality == 0)
+        denoiseQuality = 2;
+    const int denoiseSpp = (job.fidelity && job.effectiveSpp > 0)
+                               ? job.effectiveSpp : job.accumulatedSpp;
     Photo photo;
     photo.allocate(width, height);
     photo.exposure = job.config.exposure;
@@ -1207,6 +1452,16 @@ void RenderServer::encodePreview(const EncodeJob& job) {
                                 + ppd.radiance_Id + ppd.radiance_Is
                                 + ppd.emission;
         photo.channels.finalColor[i] = float4(finalColor, 1.0f);
+        // Console parity: postProcess consumes the split AOVs, baseColor and
+        // emission (emission blur / albedo-guided detail). The server used to
+        // fill ONLY finalColor, so a delivery encode diverged slightly from
+        // the CLI even with identical radiance.
+        photo.channels.directDiffuse[i]    = float4(ppd.radiance_Dd, 1.0f);
+        photo.channels.directSpecular[i]   = float4(ppd.radiance_Ds, 1.0f);
+        photo.channels.indirectDiffuse[i]  = float4(ppd.radiance_Id, 1.0f);
+        photo.channels.indirectSpecular[i] = float4(ppd.radiance_Is, 1.0f);
+        photo.channels.baseColor[i] = float4(ppd.baseColor, 1.0f);
+        photo.channels.emission[i]  = float4(ppd.emission, 1.0f);
         sunMask[i] = ppd.sunMask;
         if (job.denoise) {
             radD[i].radiance = ppd.radiance_Dd; radD[i].Var = ppd.var_Dd;
@@ -1241,9 +1496,18 @@ void RenderServer::encodePreview(const EncodeJob& job) {
     photo.postProcess(Photo::Full |
                       (doBloom ? Photo::DoBloom : 0) |
                       (job.denoise ? Photo::DoDenoise : 0),
-                      job.accumulatedSpp, denoiseQuality);
+                      denoiseSpp, denoiseQuality);
 
     const std::vector<uint8_t> rgb = photo.rgbBytes();
+    // Local-reprojection depth: the browser rebuilds this grid into a
+    // world-space mesh and renders it with the live camera while the GPU
+    // catches up. Capped at 320x240 (~115 KB at 16:9) — the warp is a motion
+    // preview, not a delivery frame.
+    std::vector<unsigned char> depthBytes;
+    int depthWidth = 0, depthHeight = 0;
+    float depthScale = 64.0f;
+    buildDepthMap(job.output, width, height, job.camera, 320, 240,
+                  depthBytes, depthWidth, depthHeight, depthScale);
     std::vector<unsigned char> preview, finalBytes;
     auto writeBytes = [](void* context, void* data, int size) {
         auto* bytes = static_cast<std::vector<unsigned char>*>(context);
@@ -1281,6 +1545,10 @@ void RenderServer::encodePreview(const EncodeJob& job) {
         session.previewHeight = height;
         session.previewSpp = job.accumulatedSpp;
         session.previewGeneration = job.generation;
+        session.previewDepth = depthBytes;
+        session.previewDepthWidth = depthWidth;
+        session.previewDepthHeight = depthHeight;
+        session.previewDepthScale = depthScale;
         ++session.previewSequence;
         sequence = session.previewSequence;
         if (session.activeJob)
@@ -1290,19 +1558,26 @@ void RenderServer::encodePreview(const EncodeJob& job) {
             rit->second.previewBytes = session.previewBytes;
             rit->second.previewSpp = session.previewSpp;
             rit->second.previewSequence = sequence;
+            rit->second.depthBytes = depthBytes;
+            rit->second.depthWidth = depthWidth;
+            rit->second.depthHeight = depthHeight;
+            rit->second.depthScale = depthScale;
             if (finalChunk) rit->second.finalBytes = std::move(finalBytes);
             rit->second.encoded = true;
         }
     }
     const int accumulated = job.accumulatedSpp;
+    const std::string extras =
+        previewExtras(job.camera, job.renderId, sequence, depthWidth, depthHeight,
+                      depthScale);
     publishEvent(job.sessionId,
                  eventJson("progress", job.renderId, job.sessionId,
                            job.generation, accumulated, job.spp,
-                           double(accumulated), sequence, width, height));
+                           double(accumulated), sequence, width, height, extras));
     publishEvent(job.sessionId,
                  eventJson("preview-ready", job.renderId, job.sessionId,
                            job.generation, accumulated, job.spp,
-                           double(accumulated), sequence, width, height));
+                           double(accumulated), sequence, width, height, extras));
     // Final chunk (A4): completion is announced here — after finalBytes are
     // stored — instead of from the GPU worker, so a browser reacting to
     // render-completed can immediately GET /image.
@@ -1378,6 +1653,40 @@ std::string RenderServer::previewData(const std::string& id, int& status,
     return std::string(it->second.previewBytes.begin(), it->second.previewBytes.end());
 }
 
+std::string RenderServer::depthData(const std::string& id, int& status,
+                                    std::string& contentType) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = sessions_.find(id);
+    if (it == sessions_.end()) {
+        status = 404;
+        return R"({"error":"session_not_found"})";
+    }
+    if (it->second.previewDepth.empty()) {
+        status = 404;
+        return R"({"error":"no_depth"})";
+    }
+    status = 200;
+    contentType = "application/octet-stream";
+    return std::string(it->second.previewDepth.begin(), it->second.previewDepth.end());
+}
+
+std::string RenderServer::renderDepth(const std::string& renderId, int& status,
+                                      std::string& contentType) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = renders_.find(renderId);
+    if (it == renders_.end()) {
+        status = 404;
+        return R"({"error":"render_not_found"})";
+    }
+    if (it->second.depthBytes.empty()) {
+        status = 404;
+        return R"({"error":"no_depth"})";
+    }
+    status = 200;
+    contentType = "application/octet-stream";
+    return std::string(it->second.depthBytes.begin(), it->second.depthBytes.end());
+}
+
 std::string RenderServer::cancelSession(const std::string& id, int& status) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = sessions_.find(id);
@@ -1389,13 +1698,81 @@ std::string RenderServer::cancelSession(const std::string& id, int& status) {
     return R"({"accepted":true})";
 }
 
+std::string RenderServer::homeSession(const std::string& id, int& status) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = sessions_.find(id);
+    if (it == sessions_.end()) {
+        status = 404;
+        return R"({"error":"session_not_found"})";
+    }
+    SessionInfo& session = it->second;
+    if (session.activeJob) cancelIfActive(session.activeJob);
+    // Exact preset values (server-side floats, not JSON-rounded client
+    // values) + display/sun defaults: the fidelity render then matches the
+    // CLI delivery frame bit-for-bit.
+    session.camera = session.homeCamera;
+    session.config = session.homeConfig;
+    session.lastActivity = std::chrono::steady_clock::now();
+    ++session.generation;
+    std::ostringstream body;
+    body << "{\"accepted\":true,\"generation\":" << session.generation
+         << ",\"exposure\":" << session.config.exposure
+         << ",\"warmTint\":" << session.config.warmTint
+         << ",\"saturationBoost\":" << session.config.saturationBoost
+         << ",\"sun\":{\"has\":" << (session.config.sunHas ? "true" : "false")
+         << ",\"az\":" << session.config.sunAz
+         << ",\"el\":" << session.config.sunEl
+         << ",\"int\":" << session.config.sunInt << "}}";
+    return body.str();
+}
+
+std::string RenderServer::closeSession(const std::string& id, int& status) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sessions_.find(id);
+        if (it == sessions_.end()) {
+            status = 404;
+            return R"({"error":"session_not_found"})";
+        }
+        if (it->second.activeJob) cancelIfActive(it->second.activeJob);
+        // Close the sockets first so the browser sees the session go away
+        // immediately (pagehide does not wait for a reply).
+        for (auto& weak : it->second.eventChannels)
+            if (auto channel = weak.lock()) channel->close();
+    }
+    // CUDA buffers are freed on the GPU worker (same rule as gcLoop: never
+    // cudaFree from an HTTP thread).
+    scheduler_.submit(0, [this, id](const RenderScheduler::Job&) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (sessions_.erase(id) > 0)
+            std::cerr << "session " << id << " closed by client\n";
+        for (auto it = renders_.begin(); it != renders_.end();) {
+            const RenderJobState s = it->second.job->state();
+            const bool terminal = s == RenderJobState::completed ||
+                                  s == RenderJobState::canceled ||
+                                  s == RenderJobState::failed;
+            if (it->second.sessionId == id && terminal)
+                it = renders_.erase(it);
+            else
+                ++it;
+        }
+    });
+    return R"({"closed":true})";
+}
+
 std::string RenderServer::route(const std::string& method, const std::string& path,
                                 const std::string& body, int& status,
                                 std::string& contentType) {
     contentType = "application/json";
     if (method == "OPTIONS") return R"({"ok":true})";
-    if (method == "GET" && path == "/api/health")
-        return R"({"ok":true,"service":"Raypr3sso","gpuWorker":true})";
+    if (method == "GET" && path == "/api/health") {
+        std::string body = R"({"ok":true,"service":"Raypr3sso","gpuWorker":true)";
+        const std::string showcase = showcaseModelId();
+        if (!showcase.empty())
+            body += ",\"showcaseModel\":\"" + jsonEscape(showcase) + "\"";
+        body += "}";
+        return body;
+    }
     // 速率限制（设计 13）：创建 session / 更新相机 / 启动 render。
     if (method == "POST" && path == "/api/sessions" &&
         !rateLimiter_.allow("create-session", 10, 60)) {
@@ -1409,19 +1786,29 @@ std::string RenderServer::route(const std::string& method, const std::string& pa
         const std::string id = path.substr(prefix.size());
         if (method == "GET" && id.size() > 8 && id.rfind("/preview") == id.size() - 8)
             return previewData(id.substr(0, id.size() - 8), status, contentType);
+        if (method == "GET" && id.size() > 6 && id.rfind("/depth") == id.size() - 6)
+            return depthData(id.substr(0, id.size() - 6), status, contentType);
         if (method == "GET") return sessionStatus(id, status);
+        if (method == "POST" && id.size() > 5 && id.rfind("/home") == id.size() - 5)
+            return homeSession(id.substr(0, id.size() - 5), status);
         if (method == "POST" && id.size() > 7 && id.rfind("/render") == id.size() - 7)
             return submitRender(id.substr(0, id.size() - 7), body, status);
         if (method == "POST" && id.size() > 7 && id.rfind("/camera") == id.size() - 7)
             return updateCamera(id.substr(0, id.size() - 7), body, status);
         if (method == "POST" && id.size() > 8 && id.rfind("/cancel") == id.size() - 7)
             return cancelSession(id.substr(0, id.size() - 7), status);
+        // pagehide cleanup: release the session (and its GPU buffers) now
+        // instead of waiting for the 900 s TTL.
+        if (method == "POST" && id.size() > 6 && id.rfind("/close") == id.size() - 6)
+            return closeSession(id.substr(0, id.size() - 6), status);
     }
     const std::string rendersPrefix = "/api/renders/";
     if (path.rfind(rendersPrefix, 0) == 0) {
         const std::string id = path.substr(rendersPrefix.size());
         if (method == "GET" && id.size() > 8 && id.rfind("/preview") == id.size() - 8)
             return renderImage(id.substr(0, id.size() - 8), false, status, contentType);
+        if (method == "GET" && id.size() > 6 && id.rfind("/depth") == id.size() - 6)
+            return renderDepth(id.substr(0, id.size() - 6), status, contentType);
         if (method == "GET" && id.size() > 6 && id.rfind("/image") == id.size() - 6)
             return renderImage(id.substr(0, id.size() - 6), true, status, contentType);
         if (method == "POST" && id.size() > 7 && id.rfind("/cancel") == id.size() - 7)
@@ -1610,27 +1997,69 @@ bool RenderServer::handleWebSocket(int clientSocket, const std::string& request)
                                       }),
                        channels.end());
         channels.push_back(channel);
+        // An open WebSocket counts as liveness: without this, a viewer that
+        // only watches (no camera/render submits) was garbage-collected at
+        // the TTL while still connected.
+        it->second.lastActivity = std::chrono::steady_clock::now();
         auto entry = scenes_.find(it->second.modelId);
         if (entry != scenes_.end() && entry->second.state == SceneEntry::State::ready)
             channel->push("{\"type\":\"session-ready\",\"sessionId\":\"" + it->second.id +
                           "\",\"model\":\"" + it->second.modelId + "\"}");
     }
 
-    // Idle receive timeout: lets the loop drain the event queue while the
-    // browser sends nothing.
-    timeval tv{};
-    tv.tv_sec = 0;
-    tv.tv_usec = 200 * 1000;
-    setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    auto touchSession = [this, &sessionId] {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sessions_.find(sessionId);
+        if (it != sessions_.end())
+            it->second.lastActivity = std::chrono::steady_clock::now();
+    };
 
     constexpr size_t kMaxClientPayload = 1 << 20;
     bool alive = true;
+    auto lastTx = std::chrono::steady_clock::now();
     while (alive && !stopping_.load(std::memory_order_acquire)) {
         // drain outbound events first
         std::string event;
-        while (channel->tryPop(event))
+        while (channel->tryPop(event)) {
             if (!sendWebSocketText(clientSocket, event)) { alive = false; break; }
+            lastTx = std::chrono::steady_clock::now();
+        }
         if (!alive) break;
+        if (channel->isClosed()) {
+            // Session was garbage-collected / closed: tell the browser so it
+            // reconnects instead of staying on a dead session.
+            http::sendWebSocketControl(clientSocket, 0x08, "session closed");
+            break;
+        }
+
+        // Wait for either a client frame or an event-channel wakeup. The
+        // old 200 ms SO_RCVTIMEO polling added up to 200 ms of preview
+        // latency per event; the self-pipe wakes this immediately.
+        pollfd fds[2];
+        fds[0].fd = clientSocket;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        fds[1].fd = channel->waitFd();
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        const nfds_t nfds = fds[1].fd >= 0 ? 2 : 1;
+        const int ready = poll(fds, nfds, 1000);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0) {
+            // Idle tick: keep-alive ping so the client/proxies do not drop
+            // a quiet viewer before the next interaction.
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastTx > std::chrono::seconds(25)) {
+                if (!http::sendWebSocketControl(clientSocket, 0x09, "")) break;
+                lastTx = now;
+            }
+            continue;
+        }
+        if (nfds == 2 && (fds[1].revents & POLLIN)) channel->drainWake();
+        if (!(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
 
         // read one client frame (masked; only Ping/Close are interpreted)
         http::WebSocketFrame frame;
@@ -1638,11 +2067,13 @@ bool RenderServer::handleWebSocket(int clientSocket, const std::string& request)
             http::readWebSocketFrame(clientSocket, frame, kMaxClientPayload);
         if (rc == http::FrameRead::idle) continue;
         if (rc == http::FrameRead::error) break;
+        touchSession();   // any client activity keeps the session alive
 
         if (frame.opcode == 0x8) break;   // Close
         if (frame.opcode == 0x9) {        // Ping -> Pong (echo payload)
             if (!http::sendWebSocketControl(clientSocket, 0x0A, frame.payload))
                 alive = false;
+            lastTx = std::chrono::steady_clock::now();
         }
         // client text/binary frames are not interpreted in this version
     }
@@ -1659,7 +2090,11 @@ int RenderServer::run() {
     // concurrent getenv — so it must never run from createSession on an
     // HTTP thread. Pre-launch env still overrides (rig never overwrites a
     // variable the operator set explicitly).
+    const std::string showcase = showcaseModelId();
     for (const auto& spec : kModels) {
+        // Delivery mode installs ONLY the showcase scene's rig; the shared
+        // env cannot represent two looks in one process (sky/lamp bake).
+        if (!showcase.empty() && spec.id != showcase) continue;
         ScenePreset preset;
         if (findScenePreset(spec.preset, preset) && preset.rigEnv) {
             std::vector<std::string> installed;

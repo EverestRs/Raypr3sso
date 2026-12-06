@@ -50,6 +50,13 @@ struct ScenePreset {
     float indoorMin[3] = {0.0f, 0.0f, 0.0f};
     float indoorMax[3] = {0.0f, 0.0f, 0.0f};
     float indoorMargin = 1.5f;
+    // Walk-in entry aperture (optional): the one opening in the front wall
+    // the wheel fly-dolly is allowed to pass through — the bistro door glass.
+    // A zero-min/zero-max box means "no guided entry". Published to the
+    // client, which keeps the approach rail inside it and uses it as the
+    // only wall hole for collision.
+    float entryMin[3] = {0.0f, 0.0f, 0.0f};
+    float entryMax[3] = {0.0f, 0.0f, 0.0f};
 };
 
 // Parsed rig profile: the subset of RENDER_* keys that must switch per

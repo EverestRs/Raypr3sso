@@ -35,20 +35,23 @@ private:
     // serialized JSON events; the WebSocket thread drains and sends them.
     // Bounded — a slow consumer drops the oldest events instead of ever
     // blocking the worker, and the producer never touches sockets.
+    //
+    // A self-pipe (wakeRead/wakeWrite) wakes the WebSocket thread's poll()
+    // the moment an event lands, so preview events no longer sit behind the
+    // old 200 ms SO_RCVTIMEO polling tick. If the pipe cannot be created the
+    // channel still works, the reader just falls back to a timed poll.
     struct EventChannel {
         static constexpr size_t kMaxEvents = 64;
+        EventChannel();
+        ~EventChannel();
+        EventChannel(const EventChannel&) = delete;
+        EventChannel& operator=(const EventChannel&) = delete;
+
         std::mutex mutex;
         std::deque<std::string> queue;
         bool closed = false;
 
-        void push(std::string event) {
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (closed) return;
-                if (queue.size() >= kMaxEvents) queue.pop_front();
-                queue.push_back(std::move(event));
-            }
-        }
+        void push(std::string event);
         bool tryPop(std::string& out) {
             std::lock_guard<std::mutex> lock(mutex);
             if (queue.empty()) return false;
@@ -56,10 +59,14 @@ private:
             queue.pop_front();
             return true;
         }
-        void close() {
-            std::lock_guard<std::mutex> lock(mutex);
-            closed = true;
-        }
+        void close();
+        bool isClosed();
+        int waitFd() const { return wakeRead; }
+        void drainWake();
+
+    private:
+        int wakeRead = -1;
+        int wakeWrite = -1;
     };
 
     // Resident scene registry (design 4.1): one Model+GPUScene per
@@ -101,6 +108,11 @@ private:
         std::string modelId;
         uint64_t generation = 0;
         Camera camera;
+        // Exact preset pose/config captured at session creation. The delivery
+        // flow (POST /home + fidelity render) restores these so the final
+        // frame uses bit-identical camera/display values, not JSON-rounded
+        // client values.
+        Camera homeCamera;
         // Display parameters (design 10.4) + directional sun override (A3):
         // applied at preview encode / task build time, never part of the
         // accumulated radiance — changing them must not reset accumulation.
@@ -109,6 +121,7 @@ private:
         // Only the display/sun fields are meaningful here; the physical and
         // grade knobs are filled per chunk from the rig profile (or env).
         RenderConfig config;
+        RenderConfig homeConfig;
         // Indoor auto-exposure tier (from the preset, design 10.4): when the
         // camera is inside [indoorMin, indoorMax] the client blends the
         // per-render exposure up to indoorExposure (smoothstep over
@@ -118,6 +131,12 @@ private:
         float indoorMin[3] = {0.0f, 0.0f, 0.0f};
         float indoorMax[3] = {0.0f, 0.0f, 0.0f};
         float indoorMargin = 1.5f;
+        // Walk-in entry aperture (from the preset): the one opening in the
+        // front wall the client may fly through (door glass). Absent/zero =
+        // no guided entry. Published via the session JSON; the client uses
+        // it for the wheel fly-dolly rail and the wall collision test.
+        float entryMin[3] = {0.0f, 0.0f, 0.0f};
+        float entryMax[3] = {0.0f, 0.0f, 0.0f};
         // Position-aware rig profiles (parsed from the preset at session
         // creation — delivered per render via the task channel, NEVER via
         // setenv: HTTP threads must not mutate the process env). outdoorProf
@@ -154,6 +173,13 @@ private:
         int previewSpp = 0;             // accumulated samples at encode time
         uint64_t previewGeneration = 0;
         uint64_t previewSequence = 0;   // bumps on every encoded preview
+        // Reprojection depth (local browser preview): 16-bit little-endian
+        // linear view depth aligned to the preview image, sampled on a
+        // <=320x240 grid. 0 = sky/no hit. depthScale maps q/65535 to metres.
+        std::vector<unsigned char> previewDepth;
+        int previewDepthWidth = 0;
+        int previewDepthHeight = 0;
+        float previewDepthScale = 64.0f;
         // Session expiry (design 13): touched by every camera/render/WS
         // request; GC erases idle sessions on the GPU worker.
         std::chrono::steady_clock::time_point lastActivity =
@@ -183,6 +209,10 @@ private:
         std::vector<unsigned char> finalBytes;  // lossless PNG captured at chain end
         int previewSpp = 0;
         uint64_t previewSequence = 0;
+        // Reprojection depth matching previewBytes (see SessionInfo).
+        std::vector<unsigned char> depthBytes;
+        int depthWidth = 0, depthHeight = 0;
+        float depthScale = 64.0f;
     };
 
     // One chunk of a progressive render chain (design 4.3). Points into
@@ -221,6 +251,11 @@ private:
         bool reencode = false;
         // 精修链的预览走 CLI 同源 NL-means 降噪器（拖动档保持原始快速帧）。
         bool denoise = false;
+        // Delivery fidelity: use the console's denoise quality (2) and the
+        // adaptive effective average spp (not the budget) for the encode, so
+        // a delivery render matches the CLI output exactly.
+        bool fidelity = false;
+        int denoiseQuality = 0;   // 0 = server default (3)
         // Position-aware rig profile (resolved at submit from the camera
         // position; neutral defaults = "follow the startup env / CLI path").
         bool hasProfile = false;  // true = config overrides the env path
@@ -235,9 +270,17 @@ private:
         std::string sessionId, renderId;
         uint64_t generation = 0;
         int width = 0, height = 0;
+        // Camera the accumulation was rendered with: the browser needs it to
+        // unproject the depth map into world space for local reprojection.
+        Camera camera;
         int spp = 0;              // chain sample budget (final-chunk flag)
         int accumulatedSpp = 0;   // samples already folded into `output`
+        // Adaptive effective average spp from getLastGpuAvgSpp() (delivery
+        // fidelity: the CLI feeds this, not the budget, to the denoiser).
+        int effectiveSpp = 0;
         bool denoise = false;
+        bool fidelity = false;
+        int denoiseQuality = 0;   // 0 = server default (3)
         bool progressive = false;
         bool emitCompleted = false;  // final chunk: publish render-completed
                                      // after the bytes are stored (so
@@ -273,11 +316,23 @@ private:
     std::string updateCamera(const std::string& id, const std::string& body, int& status);
     std::string submitRender(const std::string& id, const std::string& body, int& status);
     std::string cancelSession(const std::string& id, int& status);
+    // Restore the exact preset camera/config and invalidate the accumulation
+    // (delivery flow). Bumps generation, cancels the active chain.
+    std::string homeSession(const std::string& id, int& status);
+    // Release a session immediately (browser pagehide): cancel the active
+    // job, wake its WebSocket channels with a Close, erase it. Keeps the
+    // 900 s TTL from holding GPU/render records for a closed tab.
+    std::string closeSession(const std::string& id, int& status);
     std::string previewData(const std::string& id, int& status, std::string& contentType);
+    // 16-bit linear view depth (application/octet-stream) matching the last
+    // encoded preview of a session / render.
+    std::string depthData(const std::string& id, int& status, std::string& contentType);
     std::string renderStatus(const std::string& renderId, int& status);
     std::string cancelRender(const std::string& renderId, int& status);
     std::string renderImage(const std::string& renderId, bool finalImage,
                             int& status, std::string& contentType);
+    std::string renderDepth(const std::string& renderId, int& status,
+                            std::string& contentType);
     bool handleWebSocket(int clientSocket, const std::string& request);
     void runRenderChunk(const ChunkTask& task, const RenderScheduler::Job& job);
     // submitRender / runRenderChunk stages (pure extraction: same order,
@@ -290,6 +345,10 @@ private:
         int neeK = 0;            // 0 = process default (设计 17)
         bool denoise = false;
         bool progressive = false;
+        // Delivery fidelity (see ChunkTask): denoise with the CLI quality and
+        // effective adaptive spp.
+        bool fidelity = false;
+        int denoiseQuality = 0;
         int adaptiveMin = 0, adaptiveCheck = 8;
         float adaptiveThresh = 0.02f;
         float warmTint = 0.0f, saturationBoost = 0.0f;
@@ -315,6 +374,7 @@ private:
     static GPURenderArgs makeRenderArgs(const ChunkTask& task, int startSample);
     bool chunkTimedOutLocked(const std::string& renderId);
     static EncodeJob makeEncodeJob(const ChunkTask& task, int accumulated,
+                                   int effectiveSpp,
                                    std::vector<PerPixelData>&& output);
     void advanceChunkChain(const ChunkTask& task, const RenderScheduler::Job& job,
                            int accumulated, int startSample);
