@@ -30,6 +30,7 @@ static void filterVar(RadianceData* data, int width, int height);
 static void fireflyClamp(RadianceData* data, int width, int height,
                          float gate = 6.0f);
 static void despecklePass(Photo& photo, float thresh);
+static void filmGrainPass(Photo& photo, float amp255);
 template <typename Fn> static void parallelForRows(int height, Fn&& fn);
 static void filterDiffuseDemod(RadianceData* data, const HitInfo* Gbuffer,
                                int width, int height);
@@ -832,6 +833,41 @@ void Photo::finishDisplay(int shadeOptions) {
     // Post-gamma effects
     if (shadeOptions & DoFXAA)  fxaa();
     if (shadeOptions & DoDoF)   depthOfField(nullptr, 0.0f, 0.0f);
+
+    // RENDER_GRAIN=<g>: deterministic display-space film grain emulating the
+    // official plates' MC noise character (their flat surfaces carry ~4-6/255
+    // RMS grain while the denoiser leaves ours ~1-3/255). g is the RMS in
+    // 0-255 units at luma 1.0, shaped by luma^0.4 (shot-noise-like). The
+    // per-pixel hash depends only on (x, y) so repost reproduces a delivery
+    // frame byte-identically. Default off keeps legacy frames byte-identical.
+    if (const char* grainEnv = std::getenv("RENDER_GRAIN")) {
+        const float g = std::strtof(grainEnv, nullptr);
+        if (g > 0.0f && channels.finalColor) filmGrainPass(*this, g);
+    }
+}
+
+static void filmGrainPass(Photo& photo, float amp255) {
+    const int w = photo.width, h = photo.height;
+    float4* px = photo.channels.finalColor;
+    parallelForRows(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            for (int x = 0; x < w; ++x) {
+                float4& c = px[size_t(y) * w + x];
+                const float luma = 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+                const float rms = amp255 * powf(fmaxf(luma, 0.0f), 0.4f) / 255.0f;
+                const float scale = rms / 0.2887f;   // uniform noise RMS
+                for (int ch = 0; ch < 3; ++ch) {
+                    uint32_t hsh = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u +
+                                   uint32_t(ch) * 2246822519u;
+                    hsh = (hsh ^ (hsh >> 13)) * 1274126177u;
+                    hsh ^= hsh >> 16;
+                    const float u = float(hsh & 0xFFFFFFu) / 16777216.0f - 0.5f;
+                    float& v = (ch == 0) ? c.x : (ch == 1) ? c.y : c.z;
+                    v = fminf(fmaxf(v + u * scale, 0.0f), 1.0f);
+                }
+            }
+        }
+    });
 }
 
 // One-pass chroma-outlier despeckle: replace pixels whose max channel deviates
