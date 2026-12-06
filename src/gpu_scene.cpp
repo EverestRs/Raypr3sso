@@ -82,6 +82,8 @@ GPUScene::GeometryData GPUScene::packGeometry(const Model& model) {
 	gpuMaterials.indirectScales = materials.indirectScales.data();
 	gpuMaterials.opacities = materials.opacities.data();
 	gpuMaterials.iors = materials.iors.data();
+	gpuMaterials.absorptionSig = materials.absorptionSig.data();
+	gpuMaterials.hasAbsorption = materials.hasAbsorption.data();
 	gpuMaterials.emissionFactors = materials.emissionFactors.data();
 	gpuMaterials.transmittingColors = nullptr;
 	gpuMaterials.baseColorTexIds = materials.baseColorTexIds.data();
@@ -206,6 +208,8 @@ GPUScene::MaterialData GPUScene::createMaterialData(const Model& model,
 	result.indirectScales.resize(count);
 	result.opacities.resize(count);
 	result.iors.resize(count);
+	result.absorptionSig.assign(count, float3(0.0f));
+	result.hasAbsorption.assign(count, 0);
 	result.baseColorTexIds.assign(count, -1);
 	result.normalTexIds.assign(count, -1);
 	result.roughnessTexIds.assign(count, -1);
@@ -244,6 +248,20 @@ GPUScene::MaterialData GPUScene::createMaterialData(const Model& model,
 		result.emissionTexIds[i] = textureId(material.emissionMap);
 		result.packedSpecFlags[i] = material.packedSpecularMap ? 1 : 0;
 	}
+	// Diagnostic dump (RENDER_MATSTAT=1: emissive materials only; =2: all).
+	if (const char* ms = std::getenv("RENDER_MATSTAT")) {
+		const bool all = std::atoi(ms) >= 2;
+		for (int i = 0; i < count; ++i) {
+			const auto& m = materials[i];
+			if (!all && glm::length(m.emissionFactor) <= 0.0f) continue;
+			printf("MATSTAT %2d '%s' emi=(%.3f,%.3f,%.3f) base=(%.3f,%.3f,%.3f) "
+				   "rough=%.2f metal=%.2f opac=%.2f\n",
+				   i, m.name.c_str(), m.emissionFactor.x, m.emissionFactor.y,
+				   m.emissionFactor.z, m.baseColorFactor.x, m.baseColorFactor.y,
+				   m.baseColorFactor.z, m.roughnessFactor, m.metallicFactor,
+				   m.opacity);
+		}
+	}
 	return result;
 }
 
@@ -262,9 +280,24 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 	float uniformEmission = 0.3f;
 	if (const char* value = std::getenv("RENDER_EMI_UNIFORM"))
 		uniformEmission = glm::clamp(std::strtof(value, nullptr), 0.0f, 1.0f);
+	// RENDER_EMI_AXIS=0: leave the emission axis zero so the kernel weights
+	// the lobe by each emitter triangle's own normal (Falcor's Lambert
+	// emitter: L_e * max(0, dot(n, wo))). Default 1 keeps the -Y axis trick
+	// used by the exterior street lanterns.
+	bool emissionAxisOn = true;
+	if (const char* value = std::getenv("RENDER_EMI_AXIS"))
+		emissionAxisOn = std::atoi(value) != 0;
 	float fixtureGain = 1.0f;
 	if (const char* value = std::getenv("RENDER_FIXTURE_GAIN"))
 		fixtureGain = std::strtof(value, nullptr);
+	// RENDER_FIXTURE_EMI_GAMMA: decode gamma for the FIXTURE emission maps.
+	// The pow5 default is a contrast trick for grayscale bulb masks; the
+	// Bistro lamp shades carry sRGB swirl maps whose mid-greys must emit
+	// (Falcor's pyscene decodes them at 2.2), so the interior match needs
+	// 2.2 here or the fixtures lose most of their flux.
+	float fixtureEmiGamma = 5.0f;
+	if (const char* value = std::getenv("RENDER_FIXTURE_EMI_GAMMA"))
+		fixtureEmiGamma = glm::clamp(std::strtof(value, nullptr), 1.0f, 5.0f);
 	// RENDER_GLASS_OPACITY: force the opacity of every *glass* material
 	// (name match). The standalone BistroExterior has no interior behind its
 	// windows, so the dielectric glass transmits the HDRI sky and the panes
@@ -293,6 +326,24 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 	// RENDER_FOLIAGE_ALBEDO/SAT/TINT are applied per pixel in the kernel
 	// (see GPUMaterialBuffer::foliage) — they are not factor-side knobs.
 	int lampMatched = 0, foliageMatched = 0;
+	// RENDER_WINE_FIDELITY=1: adopt BistroInterior_Wine.pyscene's authored
+	// glass/liquid optics verbatim (IOR 1.55 glass, 1.33 liquids, 1.31 ice,
+	// per-meter extinction for wine bottles / red / white wine / beer). The
+	// FBX ships white IOR-less glass and the kernel's baseColor-derived sigma
+	// caps at 60/m, so without this the wine bottles render clear instead of
+	// the plate's near-black ruby glass.
+	const bool wineFidelity = std::getenv("RENDER_WINE_FIDELITY") &&
+							  std::getenv("RENDER_WINE_FIDELITY")[0] == '1';
+	int wineIorMatched = 0, wineSigMatched = 0;
+	// RENDER_GLASS_IOR: override the general TransparentGlass IOR only (the
+	// authored pyscene value is 1.55). The official plates look like THIN
+	// glass: crisp contents, mild highlights, light passes at any angle. A
+	// thick 1.55 shell instead bends the jar interiors into smooth blobs and
+	// its grazing-incidence Fresnel (~1.0) starves shadow rays, leaving the
+	// cookie jars unlit. Clamp >= 1.02 so the surface stays dielectric.
+	float glassIor = 1.55f;
+	if (const char* value = std::getenv("RENDER_GLASS_IOR"))
+		glassIor = glm::clamp(std::strtof(value, nullptr), 1.02f, 2.0f);
 
 	for (size_t i = 0; i < modelMaterials.size(); ++i) {
 		const std::string& name = modelMaterials[i].name;
@@ -369,11 +420,59 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 							 normalized.find("lantern") != std::string::npos;
 		if (fixture) {
 			if (emissionLobe > 0.0f) {
-				materials.emissionAxis[i] = float3(0.0f, -1.0f, 0.0f);
+				if (emissionAxisOn)
+					materials.emissionAxis[i] = float3(0.0f, -1.0f, 0.0f);
 				materials.emissionLobeK[i] = emissionLobe;
 				materials.emissionLobeU[i] = uniformEmission;
 			}
 			materials.emissionFactors[i] *= ceilingEmission * fixtureGain;
+			materials.emissionGamma[i] = fixtureEmiGamma;
+		}
+
+		if (wineFidelity) {
+			float iorV = 0.0f;
+			float3 sig(0.0f);
+			bool hasSig = false;
+			if (normalized == "transparentglass") {
+				iorV = glassIor;
+			} else if (normalized == "transparentglasswine") {
+				iorV = 1.55f;
+				sig = float3(102.68063f, 168.015f, 246.80438f);
+				hasSig = true;
+			} else if (normalized == "water") {
+				iorV = 1.33f;
+			} else if (normalized == "whitewine") {
+				iorV = 1.33f;
+				sig = float3(12.28758f, 16.51818f, 20.30273f);
+				hasSig = true;
+			} else if (normalized == "redwine") {
+				iorV = 1.33f;
+				sig = float3(117.13133f, 251.91133f, 294.33867f);
+				hasSig = true;
+			} else if (normalized == "beer") {
+				iorV = 1.33f;
+				sig = float3(11.78552f, 25.45862f, 58.37241f);
+				hasSig = true;
+			} else if (normalized == "ice") {
+				iorV = 1.31f;
+			}
+			if (iorV > 0.0f) {
+				materials.iors[i] = iorV;
+				// The pyscene overrides roughness/metallic on these materials
+				// with scalar values (glass 0, ice 0.1, metallic 0). A scalar
+				// factor is ignored when a texture is bound, so unbind the
+				// maps to make the override effective.
+				materials.roughnessTexIds[i] = -1;
+				materials.roughnessFactors[i] = normalized == "ice" ? 0.1f : 0.0f;
+				materials.metallicTexIds[i] = -1;
+				materials.metallicFactors[i] = 0.0f;
+				++wineIorMatched;
+			}
+			if (hasSig) {
+				materials.absorptionSig[i] = sig;
+				materials.hasAbsorption[i] = 1;
+				++wineSigMatched;
+			}
 		}
 
 		if (glassOpacity >= 0.0f && normalized.find("glass") != std::string::npos) {
@@ -424,6 +523,9 @@ void GPUScene::applyMaterialTuning(const Model& model, MaterialData& materials) 
 	if (foliageMatched > 0)
 		fprintf(stderr, "  foliage flagged: %d materials (per-pixel albedo in kernel)\n",
 				foliageMatched);
+	if (wineFidelity)
+		fprintf(stderr, "  wine fidelity: %d ior (glass %.2f), %d absorption materials\n",
+				wineIorMatched, glassIor, wineSigMatched);
 }
 
 std::vector<int> GPUScene::classifyOpaqueMaterials(const MaterialData& materials,

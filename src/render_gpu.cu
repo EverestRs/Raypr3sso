@@ -241,6 +241,32 @@ __device__ float d_foliageSpec = 1.0f;
 // smoothly instead of leaking all the sun through mip-averaged "holes".
 __device__ int d_leafCoverage = 0;
 __device__ float d_leafTransmission = 0.3f;
+// RENDER_GLASS_THIN > 0: non-absorbing transparent glass behaves as a thin
+// sheet — transmission passes straight through (no refraction, no TIR, no
+// medium segment) with the same Fresnel reflection weight, so jar contents
+// and see-through backgrounds stay crisp like the official alpha-blended
+// plates. Wine glass carrying authored absorption (hasAbsorb) keeps the
+// thick dielectric path.
+__device__ float d_glassThin = 0.0f;
+// RENDER_GLASS_REFL: scales the Fresnel reflection of thin glass (default 1).
+// The official alpha-blend glass reflects far less than a real dielectric —
+// at full Fresnel the empty tumblers read like chrome cups and the jar
+// bodies pick up a milky white veil from the bright shelving behind camera.
+__device__ float d_glassRefl = 1.0f;
+// RENDER_GLASS_ENV: uniform white environment radiance used by the
+// alpha-blend model for low-opacity glass (opacity < 0.2). The official
+// plates render such glass as near-invisible transmission plus a faint
+// white sheen (authored alpha ~0.06 blended over a bright environment) —
+// not as Fresnel mirror reflections of the dark room behind the camera.
+__device__ float d_glassEnv = 1.0f;
+// RENDER_SPEC_IBL [r g b | v]: uniform specular environment radiance added at
+// every opaque vertex (Fresnel-weighted, GGX-albedo scaled), emulating the
+// reference renderer's unoccluded specular IBL. The Bistro promo frames light
+// metals far above what the enclosed room's geometry explains; this term
+// fills exactly that gap. Default 0 keeps the legacy path byte-identical.
+__device__ float d_specIblR = 0.0f;
+__device__ float d_specIblG = 0.0f;
+__device__ float d_specIblB = 0.0f;
 
 void applyFoliageEnvFromEnv() {
     auto envf = [](const char* name, float dflt) {
@@ -282,6 +308,31 @@ void applyFoliageEnvFromEnv() {
     cudaMemcpyToSymbol(d_foliageTintB, &tb, sizeof(float));
     cudaMemcpyToSymbol(d_leafCoverage, &coverage, sizeof(int));
     cudaMemcpyToSymbol(d_leafTransmission, &transmission, sizeof(float));
+    float glassThin = 0.0f;
+    if (const char* v = std::getenv("RENDER_GLASS_THIN"))
+        glassThin = std::strtof(v, nullptr) > 0.5f ? 1.0f : 0.0f;
+    cudaMemcpyToSymbol(d_glassThin, &glassThin, sizeof(float));
+    float glassRefl = 1.0f;
+    if (const char* v = std::getenv("RENDER_GLASS_REFL")) {
+        glassRefl = std::strtof(v, nullptr);
+        glassRefl = glassRefl < 0.0f ? 0.0f : (glassRefl > 2.0f ? 2.0f : glassRefl);
+    }
+    cudaMemcpyToSymbol(d_glassRefl, &glassRefl, sizeof(float));
+    float glassEnv = 1.0f;
+    if (const char* v = std::getenv("RENDER_GLASS_ENV")) {
+        glassEnv = std::strtof(v, nullptr);
+        glassEnv = glassEnv < 0.0f ? 0.0f : (glassEnv > 8.0f ? 8.0f : glassEnv);
+    }
+    cudaMemcpyToSymbol(d_glassEnv, &glassEnv, sizeof(float));
+    float sib[3] = {0.0f, 0.0f, 0.0f};
+    if (const char* v = std::getenv("RENDER_SPEC_IBL")) {
+        const int n = std::sscanf(v, "%f %f %f", &sib[0], &sib[1], &sib[2]);
+        if (n == 1) sib[1] = sib[2] = sib[0];
+        else if (n == 2) sib[2] = sib[0];
+    }
+    cudaMemcpyToSymbol(d_specIblR, &sib[0], sizeof(float));
+    cudaMemcpyToSymbol(d_specIblG, &sib[1], sizeof(float));
+    cudaMemcpyToSymbol(d_specIblB, &sib[2], sizeof(float));
     cudaMemcpyToSymbol(d_foliageNormalBend, &normalBend, sizeof(float));
     cudaMemcpyToSymbol(d_foliageRoughMin, &roughMin, sizeof(float));
     cudaMemcpyToSymbol(d_foliageSpec, &specScale, sizeof(float));
@@ -650,6 +701,33 @@ __device__ float3 gpu_sampleBSDF(float u1, float u2,
 
         const float relEta = etaI / etaT;
         const float F = gpu_fresnelDielectric(fabsf(cosThetaI), relEta);
+
+        if (d_glassThin > 0.5f && !surface.hasAbsorb && surface.opacity < 0.2f) {
+            // Alpha-blend glass (authored alpha ~0.06): pass straight through
+            // with the (1-opacity) blend weight; the faint white sheen is
+            // added as an emissive-style term in gpu_shadeBounce. Tracing
+            // Fresnel reflections here turned the tumblers into chrome cups.
+            outDir = -inDir;
+            pdf = 1.0f;
+            const float tr = 1.0f - surface.opacity;
+            return make_float3(tr, tr, tr);
+        }
+        if (d_glassThin > 0.5f && !surface.hasAbsorb) {
+            // Thin sheet: same Fresnel reflection, but transmission is a
+            // straight pass-through — no bending, no TIR, no light-piping.
+            // RENDER_GLASS_REFL dims the reflected branch only (f < pdf),
+            // reproducing the low reflectivity of the official alpha blend.
+            if (u1 < F) {
+                outDir = 2.0f * dot(inDir, faceN) * faceN - inDir;
+                outDir = normalize(outDir);
+                pdf = F;
+                const float fr = F * d_glassRefl;
+                return make_float3(fr, fr, fr);
+            }
+            outDir = -inDir;
+            pdf = 1.0f - F;
+            return make_float3(1.0f - F, 1.0f - F, 1.0f - F);
+        }
 
         if (u1 < F) {
             // Reflect: raw BSDF = Fresnel F, pdf = F
@@ -1250,8 +1328,9 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
                                          anisoTaps, spanU, spanV);
         metallicVal = mt.x;  // Metallic in R channel (or G for some maps)
         if (metallicVal < 0.01f && mt.y > 0.01f) metallicVal = mt.y;  // Fallback
-    } else if (packedSpec && mb.roughnessTexIds[matId] >= 0) {
-        // Packed SPECULAR format: metallic in B channel
+    } else if ((packedSpec || glossSpec) && mb.roughnessTexIds[matId] >= 0) {
+        // Packed SPECULAR format: metallic in B channel (independent of the
+        // G-channel interpretation, so gloss mode keeps the metals)
         float4 rt = gpu_sampleTextureMip(mb.roughnessTexIds[matId], uv.x, uv.y, texLod, mb,
                                          anisoTaps, spanU, spanV);
         metallicVal = fminf(rt.z, 0.99f);
@@ -1332,6 +1411,10 @@ __device__ HitInfo gpu_getHitInfo(const Ray& ray, const HitRecord& hit,
     info.opacity       = mb.opacities[matId] * bcTex.w;  // Alpha from baseColor
     info.eta           = mb.iors[matId];
     info.materialID    = matId;
+    info.hasAbsorb     = (mb.hasAbsorption && matId < mb.numMaterials)
+                       ? mb.hasAbsorption[matId] : 0;
+    info.absorbSig     = info.hasAbsorb ? mb.absorptionSig[matId]
+                                        : make_float3(0.0f, 0.0f, 0.0f);
     info.foliage       = isFoliage ? 1 : 0;
     // entering was computed above from the original outward shading normal
     // (see comment there for why origGeomNormal cannot be used).
@@ -1459,6 +1542,9 @@ __device__ float3 gpu_transparentShadow(float3 org, float3 dir, float maxDist,
         // Schlick reflectance of this interface (approximate eta vs air)
         float cosI = fabsf(dot(dir, hs.surfaceNormal));
         float e = fmaxf(hs.eta, 1.01f);
+        // Thin sheet: the pane barely dims the shadow at any incidence, so
+        // evaluate the interface at a clamped eta instead of the authored one.
+        if (d_glassThin > 0.5f && !hs.hasAbsorb) e = fminf(e, 1.05f);
         float f0 = (e - 1.0f) / (e + 1.0f); f0 *= f0;
         float Fr = f0 + (1.0f - f0) * powf(fmaxf(0.0f, 1.0f - cosI), 5.0f);
         T = T * (1.0f - Fr);
@@ -2036,17 +2122,23 @@ __device__ __forceinline__ bool gpu_sampleNextBounce(
                 // transmitted ray goes to the opposite side, so
                 // dot(outDir, faceN) < 0 means transmitted.
                 if (fabsf(surface.eta - 1.0f) > 0.01f &&
-                    dot(outDir, surface.surfaceNormal) < 0.0f) {
+                    dot(outDir, surface.surfaceNormal) < 0.0f &&
+                    !(d_glassThin > 0.5f && !surface.hasAbsorb)) {
                     if (surface.entering) {
-                        // Absorption coefficient from the authored color:
+                        // RENDER_WINE_FIDELITY materials carry the pyscene's
+                        // authored per-meter extinction; everything else
+                        // derives sigma from the authored color:
                         // sigma_c = −ln(color_c) × scale (per meter), so a
                         // dark red like (0.07,0.003,0.003) drinks green/blue
                         // and glows ruby over centimetres. Pure-black
                         // factors carry no hue info — treat as clear water
                         // instead of an opaque void.
+                        float3 sig;
+                        if (surface.hasAbsorb) {
+                            sig = surface.absorbSig;
+                        } else {
                         float3 c = surface.baseColor;
                         float lumC = dot(c, make_float3(0.299f,0.587f,0.114f));
-                        float3 sig;
                         if (lumC < 0.004f) {
                             sig = make_float3(0.05f, 0.05f, 0.05f);
                         } else {
@@ -2058,6 +2150,7 @@ __device__ __forceinline__ bool gpu_sampleNextBounce(
                             sig.x = fminf(sig.x, 60.0f);
                             sig.y = fminf(sig.y, 60.0f);
                             sig.z = fminf(sig.z, 60.0f);
+                        }
                         }
                         st.medStack.push(surface.eta, sig);
                     } else {
@@ -2245,6 +2338,59 @@ __device__ __noinline__ bool gpu_shadeBounce(
     if (args.hasSun && !excludeDirect) {
         radiance += gpu_shadeSunNee(st, surface, model, args, ray, throughput,
                                     split, depth, indS);
+    }
+
+    // ---- Uniform specular environment (reference-renderer IBL) ----
+    // Fresnel-weighted, GGX-albedo scaled, no occlusion test: this models the
+    // promo renderer's IBL, which is what makes its metals read bright silver
+    // inside the enclosed room. Thin glass keeps its own F0 so grazing rims
+    // catch the same white highlights the plates show; thick absorbing glass
+    // (wine) is excluded.
+    // Only true metals and thin non-absorbing dielectrics: applying this to
+    // eta-1 opaque dielectrics (plaster, wood) overshoots them badly, and the
+    // plates show their diffuse response is already fully explained without it.
+    const bool ambMetal = surface.metallic > 0.5f;
+    const bool ambThinGlass = d_glassThin > 0.5f && gpu_isDielectric(surface) &&
+                              !surface.hasAbsorb && surface.opacity >= 0.2f;
+    if ((d_specIblR + d_specIblG + d_specIblB) > 0.0f && (ambMetal || ambThinGlass)) {
+        const float3 F0 = lerp3(make_float3(surface.specular, surface.specular,
+                                            surface.specular),
+                                surface.baseColor, surface.metallic);
+        const float NdotVamb = fmaxf(0.0f, dot(surface.surfaceNormal, -ray.direction));
+        const float fresAmb = gpu_schlickFresnel(NdotVamb);
+        const float3 Fv = F0 + (make_float3(1.0f, 1.0f, 1.0f) - F0) * fresAmb;
+        const float dirAlb = 1.0f - 0.35f * fminf(surface.roughness, 1.0f);
+        // Uniform environment radiance, NOT local incident light: scaling by
+        // the NEE irradiance blew out jar panes in the window bay (high local
+        // light, face-on Fresnel) while real IBL reflection there is tiny.
+        // Metals: the official plates' mirror-smooth metals (bronze bucket)
+        // stay dim while rough brushed finishes integrate the environment at
+        // ~full weight, so weight = 0.65 + 0.35*rough. Thin glass keeps only
+        // the squared grazing part (Fv - F0)^2: silhouette rims stay white,
+        // but the broad mid-graze veil on curved jar walls disappears.
+        float3 Fw;
+        if (ambMetal) {
+            Fw = Fv * (0.65f + 0.35f * fminf(fmaxf(surface.roughness, 0.0f), 1.0f));
+        } else {
+            const float3 g = Fv - F0;
+            Fw = g * g;
+        }
+        float3 amb = throughput * Fw * dirAlb;
+        amb.x *= d_specIblR; amb.y *= d_specIblG; amb.z *= d_specIblB;
+        radiance += amb;
+        if (depth == 0) split.radiance_Ds += amb;
+        else split.radiance_Is += amb;
+    }
+
+    // Alpha-blend white sheen for low-opacity thin glass (mirrors the
+    // sampleBSDF blend): alpha * environment over the transmitted background.
+    if (d_glassThin > 0.5f && gpu_isDielectric(surface) && !surface.hasAbsorb &&
+        surface.opacity < 0.2f) {
+        float3 sheen = throughput * surface.baseColor *
+                       (surface.opacity * d_glassEnv);
+        radiance += sheen;
+        if (depth == 0) split.radiance_Ds += sheen;
+        else split.radiance_Is += sheen;
     }
 
     if (gpu_sampleNextBounce(st, surface, ray, depth, throughput, radiance))

@@ -335,6 +335,8 @@ void Console::run() {
                 hostMat.indirectScales   = iScale.data();
                 hostMat.opacities        = opF.data();
                 hostMat.iors             = ioF.data();
+                hostMat.absorptionSig    = materialData.absorptionSig.data();
+                hostMat.hasAbsorption    = materialData.hasAbsorption.data();
                 hostMat.emissionFactors  = emF.data();
                 hostMat.transmittingColors = nullptr;
                 hostMat.baseColorTexIds  = bcTexIds.data();

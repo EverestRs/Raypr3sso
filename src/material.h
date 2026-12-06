@@ -155,6 +155,12 @@ struct GPUMaterialBuffer {
     float*  indirectScales;      // P: first-hit indirect AOV scale (default 1)
     float*  opacities;
     float*  iors;
+    // RENDER_WINE_FIDELITY: authored per-meter extinction (Beer's law) from
+    // BistroInterior_Wine.pyscene. hasAbsorption=1 makes the kernel use these
+    // coefficients instead of deriving sigma from baseColor (that heuristic
+    // caps at 60/m and so cannot represent the red wine's 294/m blue end).
+    float3* absorptionSig;   // [numMaterials]
+    int*    hasAbsorption;   // [numMaterials] 0 = derive sigma from baseColor
     float3* emissionFactors;
     float3* transmittingColors;
     int*    baseColorTexIds;     // -1 = no texture

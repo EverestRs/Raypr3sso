@@ -1133,6 +1133,20 @@ bool Model::importFbx(const std::string& model_folder,
 // BVH build + light-object grouping + sky loading — shared by the single-file
 // constructor and createCombined().
 void Model::finalizeScene(const std::string& skyMap_name) {
+    // Per-material face census (RENDER_MATSTAT): proves whether a material's
+    // geometry is actually present — the jar contents are invisible through
+    // the glass, and 0 faces would mean a missing mesh, not an optics issue.
+    if (std::getenv("RENDER_MATSTAT")) {
+        std::vector<size_t> cnt(m_materials.size(), 0);
+        for (const Face& f : m_faces) {
+            if (!f.material) continue;
+            const ptrdiff_t idx = f.material - m_materials.data();
+            if (idx >= 0 && static_cast<size_t>(idx) < cnt.size()) cnt[idx]++;
+        }
+        for (size_t i = 0; i < cnt.size(); ++i)
+            if (cnt[i]) fprintf(stderr, "  FACESTAT %2zu '%s' %zu faces\n",
+                                i, m_materials[i].name.c_str(), cnt[i]);
+    }
     if (!m_faces.empty()) {
         m_bvh.build(m_faces);
         // Print scene bounding box for camera setup reference

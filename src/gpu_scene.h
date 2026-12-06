@@ -33,6 +33,8 @@ public:
         std::vector<float3> emissionFactors;
         std::vector<float> roughnessFactors, metallicFactors, specularFactors, specularScales, indirectScales;
         std::vector<float> opacities, iors;
+        std::vector<float3> absorptionSig;
+        std::vector<int> hasAbsorption;
         std::vector<int> baseColorTexIds, normalTexIds;
         std::vector<int> roughnessTexIds, metallicTexIds, emissionTexIds;
         std::vector<int> packedSpecFlags, alphaCutout, uvFlipU, shadowOpaque, foliage;

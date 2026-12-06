@@ -82,11 +82,87 @@ inline RigProfile parseRigProfile(const char* const* rigEnv) {
 // through the windows is the room's main direct light (without it the
 // direct-diffuse AOV drops ~20x) and FIXTURE_GAIN=2.0 rebalances the
 // per-triangle textured emission (audit 13.4).
+// Interior delivery rig, calibrated 2026-12-05 against the two official
+// Falcor plates (reference/official_bistro_interior{1,2}.png). The official
+// pyscene (models/Bistro_v5_2/BistroInterior_Wine.pyscene) is emissive-only
+// (emissiveFactor x1000, no sun/sky), so the old window-sun rig is gone.
+//   - SUN_INT=0: any sun through the windows paints stripes the plates lack.
+//   - FIXTURE_GAIN=1: the x2 gain existed to undo the pow5 emission-map
+//     decode; with the true sRGB 2.2 decode it overexposed the fixtures.
+//   - EMI_LOBE=1, UNIFORM=0, AXIS=0: Falcor Lambert emitter — emission
+//     weighted by each emitter triangle's own normal (no upward leak through
+//     the shade tops; the -Y axis trick over-lit the canopy).
+//   - TONEMAP=aces + OIDN: the 480p calibration (README 13.24) matches the
+//     plate's global median/mean exactly at exposure 0.85.
+//   - WINE_FIDELITY=1: pyscene-authored glass/liquid optics (ior 1.55/1.33,
+//     per-meter wine/beer extinction) — the bottles are otherwise clear.
 inline const char* const kInteriorRig[] = {
-    "RENDER_SUN_AZ=90",
-    "RENDER_SUN_EL=12",
-    "RENDER_SUN_INT=85",
-    "RENDER_FIXTURE_GAIN=2.0",
+    "RENDER_SUN_INT=0",
+    "RENDER_FIXTURE_GAIN=1.0",
+    "RENDER_EMI_LOBE=1",
+    "RENDER_EMI_UNIFORM=0",
+    "RENDER_EMI_AXIS=0",
+    "RENDER_FIXTURE_EMI_GAMMA=2.2",
+    "RENDER_WINE_FIDELITY=1",
+    // Von Kries gray-world WB. 0.25 measured on the final fidelity frame
+    // (composite repost, 320 spp): R/B 1.410 -> 1.365 (official 1.356),
+    // sat 0.303 -> 0.285 (official denoised 0.285, raw 0.291). 0.1 left the
+    // frame at R/B 1.39 (the pyscene glass changed the frame since the
+    // 0.1 simulation).
+    "RENDER_WB_STRENGTH=0.25",
+    // Display-domain luma S-curve, quantile-matched to a lightly denoised
+    // official plate (denoising the plate barely moves its percentiles, so
+    // the contrast is real, not grain): our p10/p90 0.156/0.557 ->
+    // 0.124/0.574 vs official 0.124/0.574, median held at 0.330.
+    // 16-pt monotone cubic fitted on the delivered 4096-spp composite
+    // (interior_composite_fit.py --fit, 2026-12-06): pre-curve p50/p75/p90
+    // 0.342/0.483/0.567 -> 0.332/0.494/0.576 (official sigma-1.2 denoised
+    // 0.332/0.494/0.576).
+    "RENDER_CURVE=0.061,0.034 0.081,0.049 0.103,0.066 0.135,0.094 "
+    "0.163,0.126 0.193,0.160 0.224,0.196 0.281,0.267 0.342,0.332 "
+    "0.397,0.406 0.483,0.494 0.529,0.536 0.567,0.576 0.610,0.622 "
+    "0.705,0.742 0.914,0.933",
+    "RENDER_TONEMAP=aces",
+    "RENDER_OIDN=1",
+    // Thin-glass alpha blend (2026-12-06, README 13.24 addendum): the plates
+    // render the authored-alpha glass as near-invisible transmission plus a
+    // faint white sheen, not as Fresnel mirrors of the dark room.
+    "RENDER_GLASS_THIN=1",
+    "RENDER_GLASS_ENV=0.25",
+    // Uniform specular environment for metals (reference-style IBL): the
+    // enclosed room's traced reflections leave the Brushed_Metal counter and
+    // bar taps ~3x darker than the plates. Metals only, weight damped for
+    // smooth mirrors (0.65 + 0.35*rough) inside the kernel.
+    "RENDER_SPEC_IBL=0.20",
+    nullptr,
+};
+
+// Plate-2 look: same interior rig, but its own display curve quantile-matched
+// against official_bistro_interior2.png on the final composite (2026-12-06:
+// pre-curve p50/p75/p90 0.368/0.636/0.850 -> 0.382/0.673/0.920, official
+// 0.382/0.673/0.920). Plate 1 keeps the kInteriorRig curve, which would
+// leave plate 2's midtones ~7% dark.
+inline const char* const kInterior2Rig[] = {
+    "RENDER_SUN_INT=0",
+    "RENDER_FIXTURE_GAIN=1.0",
+    "RENDER_EMI_LOBE=1",
+    "RENDER_EMI_UNIFORM=0",
+    "RENDER_EMI_AXIS=0",
+    "RENDER_FIXTURE_EMI_GAMMA=2.2",
+    "RENDER_WINE_FIDELITY=1",
+    // Plate 2 is slightly warmer than the plate-1 rig can express with the
+    // shared 0.25 strength; 1.0 lands global R/B 1.244->1.231 (official
+    // 1.207) and sat 0.240->0.233 (0.228) with identical tone percentiles.
+    "RENDER_WB_STRENGTH=1.0",
+    "RENDER_CURVE=0.022,0.005 0.036,0.014 0.056,0.027 0.105,0.075 "
+    "0.149,0.128 0.187,0.173 0.226,0.213 0.285,0.288 0.372,0.382 "
+    "0.459,0.490 0.617,0.673 0.751,0.831 0.845,0.920 0.917,0.967 "
+    "1.000,1.000",
+    "RENDER_TONEMAP=aces",
+    "RENDER_OIDN=1",
+    "RENDER_GLASS_THIN=1",
+    "RENDER_GLASS_ENV=0.25",
+    "RENDER_SPEC_IBL=0.20",
     nullptr,
 };
 
@@ -429,37 +505,69 @@ inline void applyPresetRig(const ScenePreset& preset,
 inline bool findScenePreset(const std::string& name, ScenePreset& out) {
     out = ScenePreset{};
     if (name == "interior") {
-        // Bistro interior — camera derived from reference project's
-        // renderArguments.txt; exposure/rig from the 2026-09-14 interior
-        // delivery (README 13.4/13.5). NOTE: this engine's emission scaling
-        // (x1000 emissive factor) is not the reference engine's, so the
-        // reference file's exposure (0.42) is wrong here — 1.75 is the
-        // calibrated value that hits the official wall/median targets.
-        out.camera.position  = float3(-0.833f, 3.099f, -1.471f);
-        out.camera.direction = float3(0.993846f, -0.104828f, -0.0358017f);
+        // Bistro interior — camera is the 2026-12-05 offline PnP resection
+        // of reference/official_bistro_interior1.png on BistroInterior_Wine.fbx
+        // (scripts/pnp_camera.py: 420/448 inliers, 1.15px median, p90 1.79px).
+        // The Wine model is an exact 1.461x uniform scale of BistroInterior and
+        // carries the reference plate's bottles/tableware, so the pose is
+        // solved on Wine directly. Exposure is being recalibrated against the
+        // official plate (see README 13.24).
+        out.camera.position  = float3(-1.196851f, 3.076539f, -1.721735f);
+        out.camera.direction = float3(0.996093f, -0.087114f, -0.014512f);
         out.camera.up        = float3(0.104761f, 0.99449f, -0.00377383f);
-        out.camera.fov       = 40.5f;
-        out.spp = 4096; out.width = 1920; out.height = 1080;
-        out.exposure = 1.75f;
-        out.modelFbx = "BistroInterior.fbx";
+        out.camera.fov       = 37.8244f;
+        out.spp = 4096; out.width = 1920; out.height = 1061;
+        out.exposure = 0.85f;
+        out.modelFbx = "BistroInterior_Wine.fbx";
         out.skyFile  = "null";
-        out.note     = "interior delivery rig (sun through windows + fixture gain)";
+        out.note     = "interior delivery frame (official plate 1, Falcor emissive rig)";
         out.rigEnv   = kInteriorRig;
         return true;
     }
     if (name == "interior_quick") {
-        // Verification preset: 1080p @ 320 spp, same delivery look as
-        // `interior` (exposure 1.75, sun + fixture rig).
-        out.camera.position  = float3(-0.833f, 3.099f, -1.471f);
-        out.camera.direction = float3(0.993846f, -0.104828f, -0.0358017f);
+        // Verification preset: native plate resolution @ 320 spp, same look
+        // as `interior` (same PnP camera + rig, lower spp).
+        out.camera.position  = float3(-1.196851f, 3.076539f, -1.721735f);
+        out.camera.direction = float3(0.996093f, -0.087114f, -0.014512f);
         out.camera.up        = float3(0.104761f, 0.99449f, -0.00377383f);
-        out.camera.fov       = 40.5f;
-        out.spp = 320; out.width = 1920; out.height = 1080;
-        out.exposure = 1.75f;
-        out.modelFbx = "BistroInterior.fbx";
+        out.camera.fov       = 37.8244f;
+        out.spp = 320; out.width = 1920; out.height = 1061;
+        out.exposure = 0.85f;
+        out.modelFbx = "BistroInterior_Wine.fbx";
         out.skyFile  = "null";
         out.note     = "interior delivery look @ 320 spp";
         out.rigEnv   = kInteriorRig;
+        return true;
+    }
+    if (name == "interior2") {
+        // Official plate 2 (bar close-up). Camera solved by PnP against
+        // reference/official_bistro_interior2.png as the known render
+        // (scripts/pnp_camera.py: 203/217 inliers, 0.90px median), so no
+        // bootstrap render was needed. Same Wine model, same rig.
+        out.camera.position  = float3(7.432833f, 3.412304f, -4.649867f);
+        out.camera.direction = float3(0.983208f, -0.179105f, -0.034984f);
+        out.camera.up        = float3(0.104761f, 0.99449f, -0.00377383f);
+        out.camera.fov       = 37.7849f;
+        out.spp = 4096; out.width = 1920; out.height = 1061;
+        out.exposure = 0.85f;
+        out.modelFbx = "BistroInterior_Wine.fbx";
+        out.skyFile  = "null";
+        out.note     = "interior delivery frame 2 (official plate 2, bar close-up)";
+        out.rigEnv   = kInterior2Rig;
+        return true;
+    }
+    if (name == "interior2_quick") {
+        // Plate-2 validation at native resolution, lower spp.
+        out.camera.position  = float3(7.432833f, 3.412304f, -4.649867f);
+        out.camera.direction = float3(0.983208f, -0.179105f, -0.034984f);
+        out.camera.up        = float3(0.104761f, 0.99449f, -0.00377383f);
+        out.camera.fov       = 37.7849f;
+        out.spp = 320; out.width = 1920; out.height = 1061;
+        out.exposure = 0.85f;
+        out.modelFbx = "BistroInterior_Wine.fbx";
+        out.skyFile  = "null";
+        out.note     = "interior plate-2 look @ 320 spp";
+        out.rigEnv   = kInterior2Rig;
         return true;
     }
     if (name == "daylight") {

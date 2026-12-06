@@ -20,6 +20,11 @@ struct HitInfo {
     float  metallic;
     float  opacity;
     float  eta;           // Index of refraction (1.0 = air)
+    // RENDER_WINE_FIDELITY: authored per-meter Beer's-law extinction carried
+    // per hit (the sampling helper has no model pointer). hasAbsorb=0 means
+    // the kernel derives sigma from baseColor as before.
+    float3 absorbSig;   // set together with hasAbsorb (GPU hit info only)
+    int    hasAbsorb = 0;
     float  subsurface = 0.0f;  // Disney subsurface [0,1]
     float  sheen      = 0.0f;  // Disney sheen [0,1]
     float  sheenTint  = 0.5f;  // Disney sheen tint [0,1]

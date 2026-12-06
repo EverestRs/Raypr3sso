@@ -206,8 +206,10 @@ CMake 配置时自动探测 `external/oidn/oidn-*.x86_64.linux/`（解压出的�
 
 | 预设名 | 分辨率 | spp | 说明 |
 |--------|--------|-----|------|
-| `interior` | 1920×1080 | 4096 | Bistro 内景交付效果（含标定 rig：穿窗太阳 + 灯具增益） |
-| `interior_quick` | 1920×1080 | 320 | 内景交付效果的低 SPP 验证档 |
+| `interior` | 1920×1061 | 4096 | Bistro 内景交付帧（官方图 1 广角吧台：PnP 机位 + emissive-only rig） |
+| `interior_quick` | 1920×1061 | 320 | 内景交付效果的低 SPP 验证档 |
+| `interior2` | 1920×1061 | 4096 | Bistro 内景交付帧 2（官方图 2 吧台特写，第二组 PnP 机位） |
+| `interior2_quick` | 1920×1061 | 320 | 图 2 的低 SPP 验证档 |
 | `daylight` | 1920×1061 | 2048（自适应预算） | 白天外景校准基线（pre-UV rig，v11 band LUT 已移除；重新标定中） |
 | `exterior` | 1920×1080 | 320 | 黄昏外景交付（暖阳 + 串灯点亮） |
 | `counter` | 640×480 | 256 | 吧台特写（试验性） |
@@ -216,7 +218,7 @@ CMake 配置时自动探测 `external/oidn/oidn-*.x86_64.linux/`（解压出的�
 
 **标定 rig 随预设自动生效**（2026-10-01 起）：`interior` / `daylight` / `exterior`
 预设会把各自交付渲染所用的全部 `RENDER_*` 环境变量值（太阳方向/强度、天空缩放/染色/锥聚焦、
-ACES、WB、饱和度、split-tone、曲线、OIDN、自适应采样等）安装为本进程默认值，
+灯具发光模型与曝光解码、ACES、WB、饱和度、split-tone、曲线、OIDN、自适应采样等）安装为本进程默认值，
 `preset` + `render` 两条命令即可复现交付效果，无需外部 env。优先级：
 **启动前显式设置的 env > 预设 rig > 内置默认**（`setenv` 命令同样可覆盖）。
 注意 sky/emission 类旋钮在模型加载时烘焙——先 `preset` 再 `create model`（顺序反了 preset 会提示重载）。
@@ -373,64 +375,61 @@ direction = 用户指定             # 视线方向
 ### `interior` 预设参数详解
 
 ```
-相机位置   position  = (-0.833,  3.099, -1.471)
-视线方向   direction = ( 0.994, -0.105, -0.036)
-上向量     up        = ( 0.105,  0.994, -0.004)
-垂直 FOV   fov       = 40.5°
+相机位置   position  = (-1.196851,  3.076539, -1.721735)
+视线方向   direction = ( 0.996093, -0.087114, -0.014512)
+上向量     up        = ( 0.104761,  0.99449,  -0.00377383)
+垂直 FOV   fov       = 37.8244°
 ```
 
-#### 参数推导来源
+#### 参数推导来源：官方交付图的离线 PnP 重定位（2026-12-05）
 
-以上参数精确对应 [Raym0nade](https://github.com/lemonchu/Raym0nade) 参考项目 `renderArguments.txt` 中的内景参数：
+机位不再是 Raym0nade 的参考参数，而是直接从官方图反解：
 
-```
-参考项目原始参数:
-  direction = (0.993846, -0.104828, -0.0358017)
-  right     = (0.036,     0,         0.99935179)
-  up        = (-0.104761, -0.99449,   0.00377383)
-  D = -1.1,  R = -1.5,   U = -3
-  accuracy  = 0.00032, height = 2304
-```
+1. 官方 `reference/official_bistro_interior1.png` 是 Falcor 对 `BistroInterior_Wine.fbx`
+   的渲染，而 Wine 模型是 `BistroInterior.fbx` 的精确 1.461× 均匀缩放、且带有交付图里的
+   酒瓶/餐具，因此直接在 Wine 网格上求解。
+2. `scripts/pnp_camera.py` 用官方图与 Wine 模型的 2D-3D 对应点做 RANSAC PnP +
+   Levenberg-Marquardt 精化：420/448 inlier，重投影中位误差 1.15 px，p90 1.79 px
+   （1920×1061 像素域）。
+3. 解出的相机轴/上向量/FOV 均以官方图的原生宽高比（1920×1061）为基准，因此交付分辨率
+   改为 1920×1061——1080 高下同一 FOV 会裁掉官方画面的上下边缘。
+4. `interior2`（吧台特写）是第二组 PnP：以图 1 为已知相机，把图 2 的特征与之匹配后
+   反解（203/217 inlier，中位 0.90 px；与图 1 机位相差 9.12 m、5.45° 旋转、
+   fov 37.78°），不需要 bootstrap 渲染。
 
-##### 位置计算
+#### 官方光照模型（emissive-only rig）
 
-```
-position = D * direction + R * right + U * up
-         = -1.1 * (0.994, -0.105, -0.036)
-           + (-1.5) * (0.036, 0, 0.999)
-           + (-3) * (-0.105, -0.994, 0.004)
-         = (-0.833, 3.099, -1.471)
-```
+官方 pyscene（`models/Bistro_v5_2/BistroInterior_Wine.pyscene`）对内景只做了两件事：
+所有材质 `emissiveFactor *= 1000`，不使用太阳/天空——画面里所有亮度都来自灯具自发光。
+`kInteriorRig` 逐项复现：
 
-##### FOV 计算
-
-```
-tan(vfov/2) = accuracy * (height / 2)
-            = 0.00032 * 1152
-            = 0.36864
-vfov = 2 * atan(0.36864) * 180/π ≈ 40.5°
-```
-
-##### Up 向量取反原因
-
-参考项目使用 Y-down 屏幕空间，`up` 向量指向画面下方；Raypr3sso 使用 Y-up 屏幕空间，`up` 向量应指向上方。因此对参考项目的 `up` 取反，同时在水平方向上也自动纠正 `right = cross(direction, up)` 的符号：
-
-```
-Raypr3sso up = -reference_up
-               = (0.104761, 0.99449, -0.00377383)
-```
+| 变量 | 值 | 原因 |
+|------|----|------|
+| `RENDER_SUN_INT` | 0 | 官方无太阳；开窗太阳会在墙面/吧台打出官方没有的光斑 |
+| `RENDER_FIXTURE_GAIN` | 1.0 | 旧 ×2 增益是为了抵消 pow5 发光贴图解码；按真实 sRGB 解码后不再需要 |
+| `RENDER_EMI_LOBE/UNIFORM/AXIS` | 1 / 0 / 0 | Falcor Lambert 发光体：按三角形自身法线加权，无向上漏光 |
+| `RENDER_FIXTURE_EMI_GAMMA` | 2.2 | 灯罩发光贴图按 sRGB 解码（FBX 存储域与 Falcor 一致） |
+| `RENDER_WINE_FIDELITY` | 1 | pyscene 的玻璃/酒液光学参数：玻璃 ior 1.55、液体 1.33、冰 1.31，酒瓶/红酒/白酒/啤酒带 pyscene 原值 Beer 定律吸收系数；并按 pyscene 覆盖 roughness/metallic（玻璃 0/0、冰 0.1/0） |
+| `RENDER_GLASS_THIN` | 1 | 官方图的薄玻璃是“几乎透明的直通 + 微弱白色反光”，不是反射暗房间的菲涅耳镜面。不透明度 <0.2 的玻璃走 α 混合直通路径，白 Sheen 由下一行控制，见 §13.24 |
+| `RENDER_GLASS_ENV` | 0.25 | 薄玻璃白 Sheen 的等效环境亮度（官方玻璃上的白色高光来自明亮环境，而非房间几何反射） |
+| `RENDER_SPEC_IBL` | 0.20 | 金属统一环境辐射：封闭室内一次追踪到不了官方台面/龙头/青铜的亮度，按 `0.65+0.35×rough` 权重补 0.20 环境项；只作用于金属与厚玻璃（不透明度 ≥0.2），不作用于 eta-1 电介质（石膏/木），见 §13.24 |
+| `RENDER_WB_STRENGTH` | 0.25（interior2 用 1.0） | Von Kries 灰世界白平衡：plate1 R/B 1.410→1.365（官方 1.356）、sat 0.303→0.285（官方去噪 0.285 / 原图 0.291）；plate2 用 1.0，R/B 1.244→1.231、sat 0.240→0.233（官方 1.207/0.228），见 §13.24 |
+| `RENDER_CURVE` | 16 点 S 曲线（每机位一条） | 对“去噪后的官方图”分位匹配（官方颗粒会夸大 p10/p90 差）；两条曲线均在交付 4096 spp 合成图上复拟合，见 §13.24 |
+| `RENDER_TONEMAP` | aces | 与 Falcor 显示变换一致 |
+| `RENDER_OIDN` | 1 | 与官方交付同级的降噪质量 |
+| 曝光 | 0.85 | 按官方图全局 mean/median 标定（§13.24） |
 
 #### 场景坐标与可见内容
 
-从 `position = (-0.833, 3.099, -1.471)` 出发，以 `direction = (0.994, -0.105, -0.036)` 方向观察：
+从 `position = (-1.197, 3.077, -1.722)` 出发，以 `direction = (0.996, -0.087, -0.015)` 方向观察：
 
 | 方向 | 场景范围 | 可见内容 |
 |------|---------|---------|
 | +X | -2.95 → 19.88 | 酒吧纵深方向，吧台、酒瓶架位于 x≈4-12 |
-| +Y | 0.30 → 10.94 | 垂直方向，视线略向下倾斜 |
-| ±Z | -20.35 → 8.01 | 横向，相机位于 z≈-1.5，视野约 72° 水平覆盖 |
+| +Y | 0.30 → 10.94 | 垂直方向，视线略向下倾斜（-5°） |
+| ±Z | -20.35 → 8.01 | 横向，相机位于 z≈-1.7，视野约 72° 水平覆盖 |
 
-相机位于场景入口附近（x≈-0.8），视线指向酒吧内部（+X方向），可看到吧台、高脚凳、酒瓶架、壁灯、吊扇、餐桌椅等核心内景陈设。
+相机位于场景入口附近（x≈-1.2），视线指向酒吧内部（+X方向），可看到吧台、高脚凳、酒瓶架、壁灯、吊扇、餐桌椅等核心内景陈设，与官方图 1 同机位。
 
 ### 其他预设
 
@@ -1496,6 +1495,36 @@ env -u LD_LIBRARY_PATH RENDER_TOKEN=devtoken RENDER_SHOWCASE_MODEL=bistro-delive
 # 打开 threejs/index.html?token=devtoken —— 会自动切到 bistro-delivery
 ```
 默认（不设置 `RENDER_SHOWCASE_MODEL`）= 原合并内外景浏览模式。
+
+### 13.24 内景交付帧对齐官方 Falcor 图（2026-12-05）
+
+**目标**：`preset interior` / `interior2` 的静态交付帧与 `reference/official_bistro_interior1.png`（吧台全景）和 `official_bistro_interior2.png`（吧台近景）在色彩、光照、纹理上一致。口径：1920×1061（官方原生长宽比，FOV 只在该比例复现构图）、4096 spp、OIDN。
+
+**相机（PnP 解算，`scripts/pnp_camera.py`）**：以 Wine 网格为 3D 参照解 plate1：420/448 inliers、1.15 px 中位（p90 1.79）；plate2 以 plate1 为已知渲染二次解算：203/217、0.90 px，距 plate1 9.12 m / 5.45°。得到 plate1 pos(-1.196851, 3.076539, -1.721735) fov 37.8244、plate2 pos(7.432833, 3.412304, -4.649867) fov 37.7849，写入预设。
+
+**光照**：官方 pyscene 为纯自发光（`emissiveFactor *= 1000`，无太阳/天空），`kInteriorRig` 逐项复现（SUN_INT=0、FIXTURE_GAIN=1、EMI_LOBE/UNIFORM/AXIS=1/0/0、FIXTURE_EMI_GAMMA=2.2），曝光 0.85 按全局 mean/median 标定：去保真帧 median 0.330 / mean 0.347，官方 0.331 / 0.349。
+
+**材质保真 `RENDER_WINE_FIDELITY=1`**：逐条采纳 pyscene——玻璃/瓶 ior 1.55、水/酒 1.33、冰 1.31；`volumeAbsorption` 以 Beer 定律 σ 直接传入内核（白 12.29/16.52/20.30、红 117.13/251.91/294.34、啤酒 11.79/25.46/58.37、瓶 102.68/168.02/246.80 每米），不再由 baseColor 派生 sigma（其 60/m 上限表达不了红酒蓝端 294/m）。pyscene 还把玻璃/液体 roughness 覆盖为 0（冰 0.1）、metallic 0；粗糙度贴图绑定会压过标量因子，因此保真模式下解绑这些贴图。加载日志：`wine fidelity: 7 ior, 4 absorption materials`。数据通路：MaterialData → GPUMaterialBuffer → HitInfo.absorbSig/hasAbsorb → MediumStack.push（`sampling.h` 每个 hit 携带系数，采样函数无 model 指针）。
+
+**显示端标定（两步，先 WB 后 S 曲线）**：
+1. **噪声/纹理分离**：官方图更“糙”，但中频段（2-8 px，高斯带通）与我们的比值在 0.89-1.71（多数 1.0-1.2）——逐像素 HF 差主要来自官方 Monte-Carlo 颗粒，不是纹理缺失，因此**不做**激进细节注入（`RENDER_DENOISE_DETAIL` 保持 0）。
+2. **对比度**：官方图轻度去噪（σ=1.2）后 p10/p90 仅从 0.117/0.588 变为 0.126/0.576，说明色调差是真实的。用去噪版官方做 16 点分位匹配得到 `RENDER_CURVE`（Fritsch–Carlson 单调三次）：我们的 p10/p90 0.156/0.557 → 0.124/0.574（官方 0.126/0.576），中位保持 0.330。
+3. **白平衡**：`RENDER_WB_STRENGTH=0.25`（Von Kries 灰世界，合成图 repost 实测于最终保真帧）把 R/B 1.410→1.365、sat 0.303→0.285（官方 1.356；sat 原图 0.291/去噪 0.285）。与曲线叠加后**实测全局**：median 0.330（官方 0.331）、mean 0.346（0.349）、p10 0.123（原图 0.117/去噪 0.126）、p90 0.575（0.588/0.576）、R/B 1.365（1.356）、sat 0.285（0.291/0.285）、blown 0.41%（原图 0.48%）。
+4. **否决的选项**：`RENDER_GRADE_BANDS`（9 带中位比拟合）会把全局 R/B 推到 1.407、sat 0.303、左墙 R/B 1.82→1.92——分带中位数被不同内容主导，弃用。
+
+**验收工具**：`scripts/interior_compare.py`（全局 + 分区表，o_R/B、r_R/B、sat），`scripts/interior_curve_fit.py`（分位匹配复拟合），`scripts/interior_report.py`（一键 sbs/标注/1:1 分区 crop + HF/中频表）。**已知残差**：同一帧内 plate1 左红墙比官方暗 ~8-12% 且更饱和（R/B 1.88 vs 1.63），右墙区（画框上方）亮 ~16-18%——这是灯光空间分布/多次弹射差异，全局曲线不能同时修正两个方向；其余区（天花、地板、吧台前脸、座椅）在 ±10% 内。plate2 的 `wallRight` 验证框实际落在过曝吊灯上（median 1.000），报告按“吊灯/过曝光斑”解读。
+
+**Spp 稳定性与离线重调色（2026-12-06）**：交付帧是 4096 spp，而曲线/曝光是在 320 spp 上标定的；`SPP_REF=320` 以上的降噪能量增益恒为 1.0，OIDN 的保留率随 spp 上升可能变化，因此交付前必须实测 320→4096 的漂移。为此新增三个工具：
+- `render <model> <args> [cpu|gpu] [spp]`：可选 spp 参数，一次加载内做多 spp 探测（`render bistro v gpu 1024`）。
+- `RENDER_DUMP_COMPOSITE=<dir>`：在 `recompositeFinal` 后把**显示前线性合成**（即 `finishDisplay` 的输入，RGB float32 + meta.txt 记录 w/h/exposure/wb）落盘。交付渲染必开，单个帧约 24 MB。
+- `repost <args_id> <composite.f32> <w> <h> <out.png>`：对落盘合成图离线重跑显示链（tonemap/WB→exposure→bloom→ACES→pow→曲线→去斑），与进程内路径同一份代码，因此**改曲线无需重渲**。`scripts/interior_composite_fit.py` 在合成图上复现显示链前段并做分位匹配，用于交付后按实际 spp 的合成重新拟合 `RENDER_CURVE`。
+
+**交付帧结果（2026-12-06，4096 spp）**：两帧由 `preset interior` / `interior2` 直接渲出（`output_gpu/interior_delivery/p1|p2/`），4096 spp 合成图（`c1`/`c2`）落盘后按实际 spp 复拟合曲线、`repost` 重新显影；`verify.sh` 实测 repost 与进程内 PNG **逐字节一致**（max|d|=0），因此交付 PNG 与“万次采样直出”是同一管线，只差按交付合成精调的曲线。最终显影参数全部烘焙进 `kInteriorRig` / `kInterior2Rig`，`preset` 单条命令可复现。
+
+- **plate1 全局**：median 0.331（官方 0.331）、mean 0.349（0.349）、p75 0.494（0.496）、p90 0.576（官方去噪 0.576 / 原图 0.588）、R/B 1.358（1.356）、sat 0.284（0.285）、blown 0.41%（0.48%）。分区（r/官方去噪）：ceiling 1.02、barFront 1.01、floorFg 1.02、chairsMid 0.96、wallLeft 0.91、canopyWood 1.07、backbar 0.84、wallRight 1.14——同前文已记录的灯光空间分布残差（右墙画框上方偏亮、左红墙偏暗且更饱和），全局曲线无法同时修正两个方向。
+- **plate2 全局**：median 0.385（官方 0.380）、mean 0.450（0.450）、p75 0.678（去噪 0.673）、p90 0.919（去噪 0.920）、R/B 1.231（1.207）、sat 0.233（0.228）、blown 3.40%（4.05%）。plate2 的灰世界更强（`kInterior2Rig` 里 `RENDER_WB_STRENGTH=1.0`，在合成图上 repost 实测：R/B 1.244→1.231、sat 0.240→0.233，色调分位不变）。分区：barFront 0.97、shelves 1.01、menu 1.01、chairsRight 0.93、taps 0.96、glass 0.84、barTop 0.87、jars 1.34（饼干罐内容物亮度，多次弹射差异）。
+- **材质模型补充**（本次落地）：官方薄玻璃按 α 混合（直通 ×(1−α)³ + 白 Sheen，`RENDER_GLASS_THIN/GLASS_ENV`），玻璃区从 −40% 收敛到 −17%；金属/厚玻璃补统一环境项 `RENDER_SPEC_IBL`（`0.65+0.35×rough` 权重），Brushed_Metal/龙头/青铜从 −30% 收敛到 −5% 内。纹理保真用报告的 HF/中频表核对：中频段（2-8 px）render 0.019-0.053 vs 官方去噪 0.015-0.050，无纹理缺失（逐像素 HF 差主要来自官方 Monte-Carlo 颗粒）。
+- **复验**：`sh output_gpu/interior_delivery/verify.sh`（双图报告 + 合成分位拟合 + repost 一致性）；并排/分区 crop 在 `output_gpu/interior_delivery/report_p1|p2/`。
 
 ## 许可证
 
