@@ -24,7 +24,7 @@ from PIL import Image
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(REPO, "build/Raypr3sso")
 OUT = os.path.join(REPO, "output_gpu/calib_v2")
-OFFICIAL = os.path.join(REPO, "reference/official_bistro_daylight.png")
+OFFICIAL = os.path.join(REPO, "reference/official_bistro_exterior1_daylight.png")
 W, H, SPP = 480, 265, 320
 EXPOSURES = [0.55, 0.65, 0.75, 0.85]
 KNOTS_X = [0.0, 0.08, 0.16, 0.25, 0.35, 0.5, 0.65, 0.8, 1.0]

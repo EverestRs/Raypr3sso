@@ -8,7 +8,7 @@ import sys, os
 import numpy as np
 from PIL import Image
 
-OFF = 'reference/official_bistro_daylight.png'
+OFF = 'reference/official_bistro_exterior1_daylight.png'
 
 def lum(a): return 0.299 * a[..., 0] + 0.587 * a[..., 1] + 0.114 * a[..., 2]
 

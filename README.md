@@ -1,7 +1,8 @@
 # Raypr3sso — CUDA 路径追踪渲染器 + 浏览器实时查看
 
 **一句话**：从零实现的 CUDA 路径追踪渲染器（Disney BSDF / MIS / BVH / 波前管线 / 自研降噪与调色），
-对标 NVIDIA 官方 Bistro 渲染图逐区域校准（2026-11 修复 FBX UV 镜像后，已完成曝光/曲线重标定与 foliage P0–P3），
+对标 NVIDIA 官方 Bistro 渲染图逐区域校准（2026-11 修复 FBX UV 镜像后完成曝光/曲线重标定与 foliage P0–P3；
+2026-12 内外景各两轮官方图对齐：内景两张 Falcor 图 + 外景两张白天图，逐材质/逐分位/逐像素验收，§13.24/§13.25），
 并通过内置的远程渲染服务在浏览器里
 **实时渐进查看**——默认白天街面机位，第一人称操作（左键拖动视角、WASD 移动、
 Q/E 升降、滚轮变焦，本地深度重投影跟手），停手后 960×540@128spp 自动精修；
@@ -28,7 +29,7 @@ Q/E 升降、滚轮变焦，本地深度重投影跟手），停手后 960×540@
 | 浏览器实时查看（交互档 320×180@8spp + 深度重投影，WASD/QE/左键/滚轮） | 首帧约几秒（8spp+OIDN），交互源帧 300ms；JPEG 预览 50–190KB（960×540） |
 | 渐进精修（960×540 @128spp，OIDN 中间/终帧；浏览器默认关自适应） | 约 1 分钟级完整收敛（V100；取决于 OIDN 与 GPU 占用），spp/ETA 实时可见 |
 | FBX UV 修复（V 轴翻转） | 招牌/菜单文字方向正确（`gallery/uvfix_evidence.jpg`） |
-| 官方白天外景对齐（逐区域校准，README §13.15） | 2026-11-27 交付帧（原生 1920）：吊篮 sat 0.351 vs 官方 0.376、glow 0.146 vs 0.120；median 0.382 vs 0.348、R/B 1.186 vs 0.978（暖偏为已知残差） |
+| 官方白天外景对齐（逐区域+逐材质+逐像素验收，README §13.25） | 2026-12-07 双图交付帧（原生 1920×1061）：图 1 median 0.345 vs 官方 0.349、p75/p90 命中到 ±0.002、blown 0.00% vs 0.02%、hf 0.072 vs 0.068（grain 匹配）、逐像素 MAE 0.116；掩蔽材质比值 facade 0.99 / Vespa 1.02 / lamp 金属 1.01；图 2 机位 PnP 解算 0.54px，median 0.118 vs 0.123、R/B 1.077 vs 1.108、MAE 0.102 |
 | 内景对齐（红墙/地板/中位亮度） | 旧 UV 基线：红墙 0.395 vs 官方 0.394，地板 -6%（rig 保留，UV 修复后待复核） |
 | 合并内外景浏览（双 FBX 同一 BVH，窗内外互通） | 3.9M 面 / 618 纹理，加载 ~1 分钟 |
 | 纹理 BC 压缩驻显存（内核软件解码） | 纹理显存 -80%（1.6GB），逐字节无损 |
@@ -42,8 +43,13 @@ Q/E 升降、滚轮变焦，本地深度重投影跟手），停手后 960×540@
 
 | | |
 |---|---|
+| <img src="gallery/delivery_exterior_p1_20261207.jpg" width="400"/> | <img src="gallery/delivery_exterior_p2_20261207.jpg" width="400"/> |
+| 白天外景交付帧 1（官方图 1 机位，1920×1061，自适应 2048spp + OIDN + grain，2026-12-07，§13.25） | 白天外景交付帧 2（官方图 2 机位，同 rig、自有曲线/WB，2026-12-07） |
+
+| | |
+|---|---|
 | <img src="gallery/delivery_20261127.jpg" width="400"/> | <img src="gallery/uvfix_evidence.jpg" width="400"/> |
-| 白天外景交付帧（1920×1061，有效 2010spp + OIDN，2026-11-27；foliage P0–P3 + 重标定 tone） | 同机位 UV 修复前/后（MENU 牌） |
+| 上一轮白天外景交付帧（2026-11-27；foliage P0–P3 + 重标定 tone，已被 12-07 轮取代） | 同机位 UV 修复前/后（MENU 牌） |
 
 交互 GIF（渐进收敛）：`gallery/refine.gif`（上图右）。
 旧交付图（镜像贴图时代，以及 UV 修复初期的 480 验证帧 `uvfix_daylight.jpg`）归档在 `gallery/archive_pre_uvfix/`，不再代表当前效果。
@@ -210,7 +216,8 @@ CMake 配置时自动探测 `external/oidn/oidn-*.x86_64.linux/`（解压出的�
 | `interior_quick` | 1920×1061 | 320 | 内景交付效果的低 SPP 验证档 |
 | `interior2` | 1920×1061 | 4096 | Bistro 内景交付帧 2（官方图 2 吧台特写，第二组 PnP 机位） |
 | `interior2_quick` | 1920×1061 | 320 | 图 2 的低 SPP 验证档 |
-| `daylight` | 1920×1061 | 2048（自适应预算） | 白天外景校准基线（pre-UV rig，v11 band LUT 已移除；重新标定中） |
+| `daylight` | 1920×1061 | 2048（自适应预算） | 白天外景交付帧 1（官方外景图 1 街角：PnP 机位 + 逐材质校准 rig，§13.25） |
+| `daylight2` | 1920×1061 | 2048（自适应预算） | 白天外景交付帧 2（官方外景图 2 侧街咖啡座：PnP 机位，共享 rig + 自有曲线，§13.25） |
 | `exterior` | 1920×1080 | 320 | 黄昏外景交付（暖阳 + 串灯点亮） |
 | `counter` | 640×480 | 256 | 吧台特写（试验性） |
 | `wide` | 640×480 | 128 | 俯视全景（试验性） |
@@ -229,8 +236,9 @@ preset/脚本中删除（`RENDER_GRADE_BANDS` 解析器保留）；曝光与 `RE
 ### 白天外景基线一键复现
 
 ```bash
-./scripts/render_bistro_official_match.sh          # 1080p 自适应 2048 预算，~30-70 分钟
-# 或交互式：
+# 图 1（街角）与图 2（侧街咖啡座）两张交付帧 + 合成落盘，~2h：
+sh output_ext/delivery/run_deliveries.sh
+# 或交互式单帧：
 ./build/Raypr3sso << 'EOF'
 preset daylight myargs
 create model bext models/Bistro_v5_2 BistroExterior.fbx models/Bistro_v5_2/qwantani_azm55_4k.hdr
@@ -238,9 +246,14 @@ render bext myargs gpu
 exit
 EOF
 ```
-输出到 `output_gpu/official_match_uvfix/`。旧 v11 交付（`output_gpu/archive_pre_uvfix/final_daylight_v11/`，
+
+`preset daylight` / `preset daylight2` 自带全部标定 rig（§13.25：逐材质
+`RENDER_MAT_*`、天光/太阳、每图一条曲线、`RENDER_GRAIN`），`preset` +
+`render` 两条命令即可复现交付效果；离线复评用
+`scripts/exterior_report.py`（逐像素 MAE/PSNR + 分区 + 1:1 crop）。
+旧 v11 交付（`output_gpu/archive_pre_uvfix/final_daylight_v11/`，
 mean 0.98× 官方、facade 1.54×、R/B 1.053 vs 1.019）是**镜像 UV 时代**的结果，
-仅作历史基线；UV 修复后的曝光/曲线已于 2026-11-25 重标定并写入预设/脚本（§13.13 末注）。
+仅作历史基线。
 
 ### 浏览器实时浏览（内外景合一）
 
@@ -1533,6 +1546,42 @@ env -u LD_LIBRARY_PATH RENDER_TOKEN=devtoken RENDER_SHOWCASE_MODEL=bistro-delive
 - **饼干罐与金属**（`RENDER_JAR_ROUGH=1.0`、`RENDER_JAR_ALBEDO=0.85`）：罐内容物解绑作者粗糙贴图（0.737 贴图在我们管线下偏亮偏油）并乘 0.85 albedo，jars 区 1.35→1.14；`RENDER_SPEC_IBL` 0.20→0.35，台面/龙头维持 −5% 内。否决：`RENDER_SPEC_IBL_UP`（仰角加权环境，barTop 反而 +18%，方向相反）。
 - **纹理**（`RENDER_NORMAL_LOD_BIAS=2.5`）：法线贴图降 2.5 mip 采样，1:1 下墙面灰泥/木纹微浮雕可见（HF/中频统计不变，纯视觉细节）。两条 `RENDER_CURVE` 均在二次渲染的 4096 spp 合成图上复拟合（`--fit`）：p1 R/B 1.364→1.354（官方 1.356）、p2 1.230→1.221，分位精确对齐；repost 复验仍 max|d|=0。
 - **复验**：`sh output_gpu/interior_delivery/verify.sh`（双图报告 + 合成分位拟合 + repost 一致性）；并排/分区 crop 在 `output_gpu/interior_delivery/report_p1|p2/`。
+
+### 13.25 外景交付帧对齐官方两张白天图（2026-12-07）
+
+**目标**：`preset daylight`（官方外景图 1，街角）与新 `preset daylight2`（官方外景图 2，侧街咖啡座）的静态交付帧，与 `reference/official_bistro_exterior{1,2}_daylight.png` 在光照、色彩、纹理材质上逐像素对齐。口径与内景轮相同：1920×1061 官方原生画布、自适应 2048 spp 预算、OIDN、波前交付管线；验收为全局分位 + 分区比值 + 真逐像素指标（MAE/PSNR/容差内像素占比）。
+
+**相机**：plate1 沿用 2026-11-25 的 PnP 解（0.47px 中位）。plate2 是新机位：官方图 2 与 plate1 视野几乎不重叠（SIFT 桥接只有 11 个几何内点），改为**猜测视角→PnP 桥接**两轮法——先由 plate1 的 3D 对应点反推侧街几何，在 (x≈2.5-7, z≈6.5-9.5) 沿立面排布 8 个猜测机位渲染对比，再以最佳猜测帧（pos(4.0,1.15,6.6), dir(-0.95,-0.03,-0.25), fov 50）为已知渲染重新解算：`scripts/pnp_camera.py` 新增 **6-DOF roll 回退**（no-roll 优化无共识集时采用无约束种子），得 plate2 pos(13.615148, 2.221595, 11.964417) dir(-0.750664,-0.009096,-0.660621) fov 38.0，25/30 内点、0.539px 中位（roll<0.5°，世界 up 保留）。解算后 1:1 叠图确认构图。
+
+**光照/材质（plate1，1920 逐材质掩蔽取证驱动）**：新增通用逐材质杠杆 `RENDER_MAT_INDIRECT/ALBEDO/SPEC/EMISSIVE`（model.cpp，`名字:值;名字:r,g,b` 分号表，indirect 乘性、走既有 first-hit indirect AOV 通道，CPU/GPU 一致）。分区中位数掩盖了真实结构（vespa 区 54% 是鹅卵石），**掩蔽到材质**后才可比：
+- `MASTER_Wood_Painted3`（绿立面，44% 区占比、100% Id）1.868×→0.990×：indirect 0.55；
+- `Vespa` 漆面 1.229×→1.020×：indirect 0.85 + 整叶高光 ×0.6（洗白的主因是宽高光不是色相，sat 0.446 vs 0.464）；
+- `Pavement_Cobblestone_Wet` 阴影街面 0.833×→0.963×：indirect 1.15（与立面反向，证明全局 INDIRECT 无解）；
+- 全局：SKY_SCALE 2.3→3.0 + 冷天光 `0.82 0.94 1.18`、INDIRECT 0.52→0.42、SUN_TINT `(1.03,0.85,0.70)`→`(1.00,0.92,0.84)`、WB 0.5→0.7、SPLIT_WARM 0.08→0.04、streetlight gain 0.57→0.50、foliage albedo 0.45→0.32；
+- 二轮 1920 反馈：`Pavement_Brick` 0.65（日光广场砖 1.355×）、`MASTER_Glass_Exterior` spec 0.35（橱窗反光 3.3×官方近黑玻璃）、`Paris_Table` 0.55、`Foliage_Paris_Flowers` 0.6。
+- 太阳 el/az 网格（55-70°×-35~-65°）实测对 plate2 明暗不敏感——**否决**“官方太阳更高”假设；官方图 2 的深露台是灯串+曲线结构，非几何。
+
+**显示端（每图一条曲线）**：`scripts/exterior_curve_fit.py` 在交付合成图上做分位传输（放宽扩张钳位 2.6——11 月的平台失败是 slope→0 塌缩，>1 的扩张安全）。plate1 曲线把 p10/p25/p50/p75/p90 精确落在官方去噪 0.083/0.162/0.361/0.600/0.846；plate2 的官方分布对比度远大于 plate1（median 0.123、p90 0.873），其曲线中段需要 2.6 扩张。颗粒：官方图 1 hf_flat 0.0677 vs 交付 0.0507 → `RENDER_GRAIN=6`（离线扫 2-8/255 定标，命中 0.0691）；官方图 2 更糙（0.1208），plate2 的 grain 单独定标。
+
+**验收工具**：`scripts/exterior_compare.py`（全局 + 双图分区 + **真逐像素** MAE/RMSE/PSNR/容差占比，同画布不缩放）、`scripts/exterior_report.py`（sbs/标注/1:1 crop + HF/中频）、`scripts/zone_forensics.py`（gbuffer 材质掩蔽 × 官方同掩蔽像素的显示域对比）、`scripts/regen_daylight_baseline.py`（1920 基线 JSON 再生）。
+
+**交付结果（2026-12-07 final 轮，1920×1061 @自适应 2048 spp + OIDN + grain）**：
+
+> **复现口径（2026-12-07 修正）**：交付帧是**进程内直出**的 preset 渲染
+> （`preset daylight` / `daylight2` + `render`），不是 repost 再显影。当初以为
+> repost 与进程内逐字节一致，验证发现外景 rig 用 sun-keyed split-tone，而
+> composite 归档里没有 sunmask，repost 会**静默退化到 luma 键**（R/B 差 ~0.02、
+> 约 20% 像素差 2/255）。已修复：`RENDER_DUMP_COMPOSITE` 现在把
+> `sunliness.f32` 与 `composite.f32` 一起落盘，`repost` 自动加载——480p 实测
+> repost 与进程内渲染**逐字节一致**（sha256 相同）。因此：交付帧 = 预设直出 PNG；
+> 归档合成 + sunliness 可在不重渲的前提下复现同一帧。另：1920 进程内渲染在
+> 同一二进制、空闲 GPU 下跨进程逐字节可复现（两次独立渲染 sha256 相同，已验证）。
+
+- plate1（`gallery/delivery_exterior_p1_20261207.jpg`）：median 0.345（官方 0.349）、mean 0.401（0.404）、p10 0.071（0.074）、p25 0.152（0.155）、p75 0.604（0.606）、p90 0.864（0.865）、R/B 1.012（1.019）、sat 0.221（0.239）、blown 0.00%（0.02%）、hf_flat 0.0719（0.0677，grain 5）；分区比值 cobble 1.01 / facade 1.15 / leftFacade 1.25 / awning 1.11 / topStrip 1.04 / rightStreet 1.02 / basket 1.14 / vespa 0.79（掩蔽到车漆本体 1.02，区中位被树影边缘的阴影街面主导）；逐像素 MAE 0.116、PSNR 15.6dB、|Δluma|<0.05 38%。
+- plate2（`gallery/delivery_exterior_p2_20261207.jpg`）：median 0.118（官方 0.123）、mean 0.247（0.255）、p10 0.013（0.015）、p25 0.038（0.040）、p75 0.320（0.324）、p90 0.836（0.873）、R/B 1.077（1.108，WB 1.0）、sat 0.311（0.286）、blown 3.70%（3.67%）、hf_flat 0.1134（0.1208，grain 6）；逐像素 MAE 0.102、PSNR 15.2dB、|Δluma|<0.05 49%。分区：whiteBldg 0.85 / awningTop 1.11 / facadeRight 1.36，深露台侧 streetMid 0.75 / tableFg 0.77 / bottle 0.66 / flowerBox 0.52——阳篷遮蔽下的天光分配与官方存在结构性差（见已知残差）。
+- **逐像素残差的构成**：官方图自带 MC 颗粒（我们已用同强度 grain 匹配其统计，但噪声序列不同——逐像素差里约 0.04-0.06 是两幅独立噪声场叠加的本底）；其余集中在树影/藤影边缘与橱窗反光（GI 分布差异）。**位级一致不可能跨渲染器达成**；本轮把可系统化的部分（曝光/曲线/色偏/材质亮度/颗粒统计）全部对齐到官方分位，逐像素指标作为上限追踪。
+
+**已知残差（结构性，逐像素口径）**：① awning R/B 2.46 vs 2.10（官方织物阴影侧带蓝，albedo tint 收效有限）；② plate1 橱窗天光反射 patch（左立面掩蔽 3.3x，官方同位置近黑——SKY_SCALE 3.0 为阴影补光所迫，与玻璃反射互相拉扯；spec 0.35 已压半）；③ plate2 深露台整体 −20~−45%（阳篷下天光/灯串能量分布差异：`RENDER_MAT_EMISSIVE=Paris_StringLights:4/8` 实测对露台亮度 +1-2%，官方 bulb 的亮是曲线顶端而非发射，否决）；④ 树冠光斑结构（官方叶影更柔、我们的 sunfleck 更碎，影响 vespa/leftFacade 区中位）；⑤ 官方图自带 MC 颗粒，本帧以同强度独立噪声匹配其统计——逐像素本底差 ~0.04-0.06 无法归零，跨渲染器位级一致不可达。
 
 ## 许可证
 

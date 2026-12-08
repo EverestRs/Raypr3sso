@@ -784,6 +784,30 @@ void Console::run() {
             for (size_t i = 0; i < n; ++i)
                 photo.channels.finalColor[i] =
                     float4(buf[i*3+0], buf[i*3+1], buf[i*3+2], 1.0f);
+            // Sun matte archive (optional): RENDER_DUMP_COMPOSITE writes
+            // sunliness.f32 next to composite.f32 when the rig runs a
+            // sun-keyed split-tone. Loading it here keeps the offline
+            // display chain identical to the in-process render (without it
+            // the split-tone falls back to the luma key, R/B ~0.02 high on
+            // the exterior delivery).
+            {
+                std::string sunPath = inPath;
+                size_t slash = sunPath.find_last_of('/');
+                sunPath = (slash == std::string::npos ? std::string(".")
+                                                      : sunPath.substr(0, slash)) +
+                          "/sunliness.f32";
+                std::ifstream fs(sunPath, std::ios::binary);
+                if (fs) {
+                    std::vector<float> sun(n);
+                    fs.read(reinterpret_cast<char*>(sun.data()),
+                            std::streamsize(n * sizeof(float)));
+                    if (fs) {
+                        photo.sunliness = std::move(sun);
+                        std::cout << "Repost: sunliness loaded from " << sunPath
+                                  << "\n";
+                    }
+                }
+            }
             const RenderArgs& args = ait->second;
             photo.exposure = args.exposure;
             photo.warmTint = args.warmTint;

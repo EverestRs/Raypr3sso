@@ -247,7 +247,7 @@ def main():
             f.write(f"{tag:18s} {m['bluePx']:7d} {m['blueMean']:9.4f} {m['satMean']:8.3f} "
                     f"{m['satP90']:7.3f} {m['lumaMean']:6.3f}  {m['paneRGB']} / {m['facadeRGB']}\n")
         f.write("\nReference (official plate, same crop regions, 480p):\n")
-        ref = metrics(os.path.join(REPO, "reference/official_bistro_daylight.png"))
+        ref = metrics(os.path.join(REPO, "reference/official_bistro_exterior1_daylight.png"))
         f.write(f"{'official':18s} {ref['bluePx']:7d} {ref['blueMean']:9.4f} {ref['satMean']:8.3f} "
                 f"{ref['satP90']:7.3f} {ref['lumaMean']:6.3f}  {ref['paneRGB']} / {ref['facadeRGB']}\n")
     print(open(os.path.join(OUT, "metrics.txt")).read())

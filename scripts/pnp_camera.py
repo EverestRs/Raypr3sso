@@ -24,7 +24,7 @@ pyassimp needs the system Assimp library (libassimp-dev).
 
 Example:
   PYTHONPATH=/tmp/pnp-py python3 scripts/pnp_camera.py \
-    --official reference/official_bistro_daylight.png \
+    --official reference/official_bistro_exterior1_daylight.png \
     --render output_gpu/official_match_uvfix/render_20261125_154301.png \
     --out output_pnp
 
@@ -54,7 +54,7 @@ except ImportError:  # pragma: no cover
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL = ROOT / "models/Bistro_v5_2/BistroExterior.fbx"
-DEFAULT_OFFICIAL = ROOT / "reference/official_bistro_daylight.png"
+DEFAULT_OFFICIAL = ROOT / "reference/official_bistro_exterior1_daylight.png"
 DEFAULT_CURRENT = [-23.011794, 6.429860, -0.190645,
                    0.965115, -0.260518, 0.026140,
                    0.0, 1.0, 0.0, 37.8505]
@@ -623,6 +623,11 @@ def main():
     ap.add_argument("--max-hit-dist", type=float, default=120.0)
     ap.add_argument("--overlay-edges", type=int, default=9000)
     ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--roll-fallback", dest="roll_fallback",
+                    action="store_true", default=True,
+                    help="use the 6-DOF seed pose if the no-roll fit fails")
+    ap.add_argument("--no-roll-fallback", dest="roll_fallback",
+                    action="store_false")
     args = ap.parse_args()
 
     if cv2 is None or least_squares is None:
@@ -674,9 +679,32 @@ def main():
 
     print("solving pose...")
     seed = solve_seed(obj, img_pts, width, height, args)
-    pose, mask, errs = fit_no_roll(obj, img_pts, seed, current, obj, img_pts,
-                                   args, width, height)
-    solved_cam = params_to_camera(pose, current["up"])
+    roll_used = False
+    try:
+        pose, mask, errs = fit_no_roll(obj, img_pts, seed, current, obj, img_pts,
+                                       args, width, height)
+        solved_cam = params_to_camera(pose, current["up"])
+    except SystemExit:
+        # The no-roll (world-up) model found no consensus set, but the
+        # unconstrained seed has good consensus: keep its roll. Plates
+        # rendered with a tilted viewer up-vector need this fallback.
+        if not args.roll_fallback:
+            raise
+        R, _ = cv2.Rodrigues(seed["rvec"])
+        upv = -R[1, :]
+        solved_cam = make_camera(seed["position"], seed["direction"], upv,
+                                 seed["fov"])
+        proj_s, _ = project(solved_cam, obj, width, height)
+        errs = np.linalg.norm(proj_s - img_pts, axis=1)
+        mask = np.isfinite(errs) & (errs <= args.inlier_px)
+        yaw = math.atan2(float(solved_cam["direction"][2]),
+                         float(solved_cam["direction"][0]))
+        pitch = math.asin(float(np.clip(solved_cam["direction"][1], -1.0, 1.0)))
+        pose = np.r_[solved_cam["position"], yaw, pitch, seed["fov"]]
+        roll_used = True
+        print(f"  no-roll fit failed; using full 6-DOF seed with roll "
+              f"({int(mask.sum())}/{len(obj)} inliers within "
+              f"{args.inlier_px}px)")
     proj, _ = project(solved_cam, obj, width, height)
     n_in = int(mask.sum())
     med = float(np.median(errs[mask])) if n_in else float("nan")
@@ -700,7 +728,7 @@ def main():
         "camera": {
             "position": [float(x) for x in solved_cam["position"]],
             "direction": [float(x) for x in solved_cam["direction"]],
-            "up": [float(x) for x in current["up"]],
+            "up": [float(x) for x in solved_cam["up"]],
             "fov_deg": float(pose[5]),
             "f_px": f_px,
             "cx_px": (width - 1) / 2.0,
@@ -708,7 +736,8 @@ def main():
         },
         "image": {"width": width, "height": height},
         "solve": {
-            "model": "pinhole, square pixels, world-up (no roll)",
+            "model": "pinhole, square pixels, full 6-DOF (roll kept)" if roll_used
+                   else "pinhole, square pixels, world-up (no roll)",
             "correspondences": len(obj),
             "inliers": n_in,
             "inlier_ratio": n_in / max(len(obj), 1),
@@ -720,7 +749,7 @@ def main():
         "current": {
             "position": [float(x) for x in current["position"]],
             "direction": [float(x) for x in current["direction"]],
-            "up": [float(x) for x in current["up"]],
+            "up": [float(x) for x in solved_cam["up"]],
             "fov_deg": current["fov"],
         },
         "delta": {
@@ -738,12 +767,15 @@ def main():
     }
     (args.out / "pose.json").write_text(json.dumps(pose_json, indent=2))
     (args.out / "solved_camera.txt").write_text(
-        "# PnP resection (world-up / no-roll)\n"
+        "# PnP resection (" + ("full 6-DOF, roll kept" if roll_used
+                               else "world-up / no-roll") + ")\n"
         f"# {n_in}/{len(obj)} inliers, median {med:.3f}px, p90 {p90:.3f}px\n"
         f"camera position {pose[0]:.6f} {pose[1]:.6f} {pose[2]:.6f}\n"
         f"camera direction {solved_cam['direction'][0]:.6f} "
         f"{solved_cam['direction'][1]:.6f} "
         f"{solved_cam['direction'][2]:.6f}\n"
+        f"camera up {solved_cam['up'][0]:.6f} "
+        f"{solved_cam['up'][1]:.6f} {solved_cam['up'][2]:.6f}\n"
         f"camera fov {pose[5]:.4f}\n"
         "# create-args prompt values:\n"
         f"{pose[0]:.6f} {pose[1]:.6f} {pose[2]:.6f}\n"

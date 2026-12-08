@@ -209,12 +209,12 @@ inline const char* const kCombinedRig[] = {
     "RENDER_SUN_INT=85",
     "RENDER_SUN_TINT=1.03 0.85 0.70",
     "RENDER_FIXTURE_GAIN=2.0",
-    "RENDER_SKY_SCALE=2.3",
+    "RENDER_SKY_SCALE=3.0",
     // Neutral daylight sky tint (was the blue street push 0.88/0.95/1.12):
     // the delivery path measured B/G 0.98 with neutral vs 1.07 (blue
     // shadows) with the old push. Load-time bake, shared by both views;
     // the interior's cool window counterlight barely notices.
-    "RENDER_SKY_TINT=0.95 0.98 1.00",
+    "RENDER_SKY_TINT=0.82 0.94 1.18",
     "RENDER_SKY_HORIZON=0.5",
     "RENDER_SKY_HTRANS=0.6",
     "RENDER_SKY_FOCUS_DIM=0.999",
@@ -227,7 +227,9 @@ inline const char* const kCombinedRig[] = {
     "RENDER_SPLIT_COOL=0",
     // Delivery luma curve (quantile transport, README 13.16): lifts the
     // midtones the old combined S-curve crushed (0.4->0.27). Shared env.
-    "RENDER_CURVE=0,0 0.08,0.03986 0.16,0.11298 0.25,0.28563 0.35,0.42959 0.5,0.50911 0.65,0.6063 0.8,0.89069 1,1",
+    // 2026-12-07: browser exterior now carries the delivery curve1
+    // (kDaylightRig); the indoor tier keeps its own exposure compensation.
+    "RENDER_CURVE=0.031,0.010 0.041,0.015 0.053,0.023 0.081,0.044 0.111,0.074 0.141,0.112 0.173,0.155 0.228,0.247 0.291,0.349 0.406,0.466 0.650,0.606 0.752,0.776 0.812,0.865 0.844,0.893 0.930,0.928 0.991,0.948",
     "RENDER_AO=1",
     // Delivery shadow fill: AO strength 0.50 and radius scaled to the
     // 480p-calibrated world footprint (README 13.15). Both encode-time env.
@@ -260,13 +262,13 @@ inline const char* const kCombinedRig[] = {
     "RENDER_MENU_GLASS_SPEC=0.3",
     "RENDER_MENU_GLASS_OPACITY=0.99",
     "RENDER_MENU_SIGN_INDIRECT_SCALE=0.55",
-    "RENDER_STREETLIGHT_METAL_GAIN=0.57",
+    "RENDER_STREETLIGHT_METAL_GAIN=0.50",
     "RENDER_STREETLIGHT_METAL_TINT=1.02 0.96 0.86",
     "RENDER_METAL_INDIRECT_SCALE=0.72",
     // Foliage P0/P1: per-pixel leaf albedo transform + coverage-aware
     // transmission (the leaf cards' material factor is white, so a
     // factor-side scale is a no-op). Same values as the delivery rig.
-    "RENDER_FOLIAGE_ALBEDO=0.45",
+    "RENDER_FOLIAGE_ALBEDO=0.32",
     "RENDER_FOLIAGE_SAT=1.30",
     "RENDER_FOLIAGE_TINT=0.90 0.97 1.08",
     "RENDER_LEAF_TRANSMISSION=0.20",
@@ -277,6 +279,17 @@ inline const char* const kCombinedRig[] = {
     "RENDER_ADAPTIVE_MIN=48",
     "RENDER_ADAPTIVE_THRESH=0.02",
     "RENDER_ADAPTIVE_CHECK=8",
+    // 2026-12-07 exterior round: the street's per-material indirect/albedo
+    // fixes (load-time; these materials exist only on the exterior). Same
+    // values as kDaylightRig; the combined interior is untouched.
+    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.55;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:0.7;Pavement_Cobblestone_Wet:1.15",
+        // 2026-12-07 second 1920 pass (masked forensics on the final composite):
+    // sunlit plaza brick 1.355x (albedo 0.65), the window-glass street/sky
+    // reflection 3.3x the plate's near-black panes (spec lobe 0.35), terrace
+    // tables 1.197x (0.55), basket flowers 1.287x + oversaturated (0.6).
+    // facadeWood itself landed 0.990, vespaBody 1.020, basketBowl 1.014.
+    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.95,1.25;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
+    "RENDER_MAT_SPEC=Vespa:0.6;MASTER_Glass_Exterior:0.35",
     nullptr,
 };
 
@@ -298,12 +311,15 @@ inline const char* const kCombinedStreetRig[] = {
     // mode itself keeps kDaylightRig's 14/0.52/0.65 and is byte-identical
     // to the CLI.
     "RENDER_SUN_INT=15",
+    // 2026-12-07 exterior round: the street carries its own (cooler) sun
+    // tint; the shared kCombinedRig keeps the indoor-calibrated warm one.
+    "RENDER_SUN_TINT=1.00 0.92 0.84",
     "RENDER_EMISSION_SCALE=0.008",
-    "RENDER_INDIRECT_SCALE=0.63",
-    "RENDER_WB_STRENGTH=0.5",
+    "RENDER_INDIRECT_SCALE=0.51",
+    "RENDER_WB_STRENGTH=0.7",
     "RENDER_SATURATION=1.8",
     "RENDER_SPLIT_KEY=sun",
-    "RENDER_SPLIT_WARM=0.08",
+    "RENDER_SPLIT_WARM=0.04",
     "RENDER_SPLIT_COOL=0",
     // Street lamps off in daylight; the delivery frame disables bloom.
     "RENDER_BLOOM=0",
@@ -324,11 +340,12 @@ inline const char* const kCombinedStreetRig[] = {
 // sun-keyed split-tone + adaptive sampling. The v11 band LUT was removed
 // 2026-11-25 (fitted on mirrored FBX UVs); re-fit after re-rendering.
 inline const char* const kDaylightRig[] = {
-    "RENDER_SKY_SCALE=2.3",
-    // 2026-11-26: neutral sky tint. The old blue push (0.80/0.92/1.22) made
-    // the sky R/B x0.76 and every shadow read blue (shadow B/G 1.07 vs the
-    // official plate 0.95); neutral tint measured B/G 0.98.
-    "RENDER_SKY_TINT=0.95 0.98 1.00",
+    "RENDER_SKY_SCALE=3.0",
+    // 2026-12-06 exterior round: bluer sky (the official's sky-lit shadow
+    // reads R/B 0.78 on the sidewalk where ours sat 1.13; scale 2.3 -> 3.0
+    // and tint -> cool blue lifted the shadowed street to 0.96x while the
+    // per-material levers below pulled the bounce-fed facade down).
+    "RENDER_SKY_TINT=0.82 0.94 1.18",
     "RENDER_SKY_HORIZON=0.5",
     "RENDER_SKY_HTRANS=0.6",
     "RENDER_SKY_FOCUS_DIM=0.999",
@@ -337,13 +354,17 @@ inline const char* const kDaylightRig[] = {
     "RENDER_SUN_AZ=-50",
     "RENDER_SUN_EL=55",
     "RENDER_SUN_INT=14",
-    "RENDER_SUN_TINT=1.03 0.85 0.70",
+    // 2026-12-06: cooler sun. The old (1.03,0.85,0.70) gold pushed every
+    // sunlit surface warm (global R/B 1.175 vs the plate's 1.019; the
+    // sunlit terrace wood read R/B 1.69 vs 1.19). (1.00,0.92,0.84) + WB 0.6
+    // lands global R/B 1.046 at 480p.
+    "RENDER_SUN_TINT=1.00 0.92 0.84",
     "RENDER_TONEMAP=aces",
     "RENDER_DENOISE=1",
     "RENDER_SATURATION=1.8",
-    "RENDER_WB_STRENGTH=0.5",
+    "RENDER_WB_STRENGTH=0.45",
     "RENDER_SPLIT_KEY=sun",
-    "RENDER_SPLIT_WARM=0.08",
+    "RENDER_SPLIT_WARM=0.04",
     "RENDER_SPLIT_COOL=0",          // no extra blue in the shade
     // Shadow fill (2026-11-28). Shadowed pixels are 87-94% indirect (Id), yet
     // this rig scaled ALL depth>=1 contributions (sky ambient included) by
@@ -356,7 +377,13 @@ inline const char* const kDaylightRig[] = {
     // 0.55/0.45 overshoots the lower mid (global P25 0.201 vs plate 0.163).
     // Sunlight is untouched, so this only raises bounced/ambient light and
     // adds no blue (SPLIT_COOL stays 0).
-    "RENDER_INDIRECT_SCALE=0.52",
+    // 2026-12-06 exterior round: 0.52 -> 0.42 with the per-material
+    // RENDER_MAT_INDIRECT list below. The global number cannot be the only
+    // lever because the official splits shadow lighting by orientation:
+    // sky-facing pavement reads 0.83x of its plate while vertical bounce-fed
+    // walls read 1.87x. Bounce down globally, materials that are pure sky
+    // light back up per-material.
+    "RENDER_INDIRECT_SCALE=0.42",
     "RENDER_AO_STRENGTH=0.50",
     // Daylight look: bloom off (the Clum>=1 threshold fires on the sunlit
     // street and the multi-scale glow washed the lamps/signs), and the
@@ -384,7 +411,7 @@ inline const char* const kDaylightRig[] = {
     // (T *= (1-alpha)+alpha*transmission per card), so filtered canopies
     // self-shadow smoothly instead of leaking all the sun through
     // mip-averaged "holes".
-    "RENDER_FOLIAGE_ALBEDO=0.45",
+    "RENDER_FOLIAGE_ALBEDO=0.32",
     "RENDER_FOLIAGE_SAT=1.30",
     "RENDER_FOLIAGE_TINT=0.90 0.97 1.08",
     "RENDER_LEAF_TRANSMISSION=0.20",
@@ -407,9 +434,32 @@ inline const char* const kDaylightRig[] = {
     // 0.52) lifted this 98%-indirect metal ~10%, landing it at +9% vs the plate
     // (960/320 abs: 0.261 vs 0.239, 480/320 0.268 vs 0.248); 0.57 puts it back
     // on target while the 0.72 rough-metal indirect scale is unchanged.
-    "RENDER_STREETLIGHT_METAL_GAIN=0.57",
+    // 2026-12-06: 0.57 -> 0.50 with the cooler sun/sky (bowl masked ratio
+    // 1.17 -> 1.085 at 480/320).
+    "RENDER_STREETLIGHT_METAL_GAIN=0.50",
     "RENDER_STREETLIGHT_METAL_TINT=1.02 0.96 0.86",
     "RENDER_METAL_INDIRECT_SCALE=0.72",
+    // 2026-12-06 exterior round, per-material indirect/albedo (the generic
+    // RENDER_MAT_* levers in model.cpp). Zone forensics vs the plate:
+    //   MASTER_Wood_Painted3 (the green facade, 44% of the facade zone,
+    //     100% Id): 1.868x too bright -> 0.60 lands masked 0.90;
+    //   Balcony_Trims/Ornaments (topStrip 1.22-1.35x): 0.60/0.50;
+    //   Vespa body (masked 1.229x, washed blue): indirect 0.85 + spec 0.6
+    //     -> masked 1.059, R/B 0.467 vs 0.492, sat 0.454 vs 0.465;
+    //   Pavement_Cobblestone_Wet (sky-lit shadow, masked 0.833x): 1.15
+    //     -> 0.963;
+    //   Paris_Table_Terrace (sunlit wood, masked 1.373x): albedo 0.75 +
+    //     indirect 0.8 (weak response, accepted residual);
+    //   Awnings_Fabric (R/B 3.4 vs 2.41): cool-red tint (1.0,0.95,1.25),
+    //     partial fix (light hue, not albedo, dominates).
+    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.55;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:0.7;Pavement_Cobblestone_Wet:1.15",
+        // 2026-12-07 second 1920 pass (masked forensics on the final composite):
+    // sunlit plaza brick 1.355x (albedo 0.65), the window-glass street/sky
+    // reflection 3.3x the plate's near-black panes (spec lobe 0.35), terrace
+    // tables 1.197x (0.55), basket flowers 1.287x + oversaturated (0.6).
+    // facadeWood itself landed 0.990, vespaBody 1.020, basketBowl 1.014.
+    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.95,1.25;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
+    "RENDER_MAT_SPEC=Vespa:0.6;MASTER_Glass_Exterior:0.35",
     // P0 texture filtering: the daylight path historically omitted these, so
     // every street-level texture was sampled bilinear-only (aliasing at
     // grazing angles, detail shimmer). Same chain the combined rigs use.
@@ -462,7 +512,12 @@ inline const char* const kDaylightRig[] = {
     // p10 0.077/0.083, p25 0.177/0.162, p75 0.603/0.603; zones cobble
     // 0.753/0.777, awning 0.191/0.192, topStrip 0.355/0.320, vespa 0.248/0.364
     // (vespa/facade residual is GI, not tone). Exposure unchanged at 0.65.
-    "RENDER_CURVE=0,0 0.08,0.03986 0.16,0.11298 0.25,0.28563 0.35,0.42959 0.5,0.50911 0.65,0.6063 0.8,0.89069 1,1",
+    // 2026-12-07 exterior round: 16-point quantile transport fitted on the
+    // final 2048-spp delivery composite (exterior_curve_fit.py, relaxed
+    // expansion clamp 2.6 — the November plateau failure was a slope->0
+    // collapse; expansions are safe). Lands p10/p25/p50/p75/p90 on the
+    // denoised plate's 0.083/0.162/0.361/0.600/0.846 exactly.
+    "RENDER_CURVE=0.031,0.010 0.041,0.015 0.053,0.023 0.081,0.044 0.111,0.074 0.141,0.112 0.173,0.155 0.228,0.247 0.291,0.349 0.406,0.466 0.650,0.606 0.752,0.776 0.812,0.865 0.844,0.893 0.930,0.928 0.991,0.948",
     // NEE area-light samples per rough hit (2026-12-01 A/B: 960x530, wavefront,
     // adaptive off, 320 spp, same seed; steady-state wall 147.3s at K=4).
     //   K=3 128.9s (-12.5%), K=2 109.5s (-25.7%) — NEE is 53% of kernel time
@@ -482,6 +537,229 @@ inline const char* const kDaylightRig[] = {
     "RENDER_ADAPTIVE_MIN=48",
     "RENDER_ADAPTIVE_THRESH=0.02",
     "RENDER_ADAPTIVE_CHECK=8",
+    // 2026-12-06: MC-grain-matched delivery. The official plate carries
+    // hf_flat 0.0677 (its own Monte-Carlo noise on flat stone); our 2008-spp
+    // OIDN frame sits at 0.0507. Offline sweep on the delivery frame:
+    // grain 6/255 (luma^0.4 shaped, deterministic per-pixel hash so repost
+    // is byte-stable) lands hf 0.0691; with the final raw-target curve the
+    // frame sits at 0.0733 at g=5 / 0.0798 at g=6 vs the plate's 0.0677,
+    // so the delivery uses 5. Plate 2 keeps its own value in kDaylight2Rig.
+    "RENDER_GRAIN=5",
+    nullptr,
+};
+inline const char* const kDaylight2Rig[] = {
+    "RENDER_SKY_SCALE=3.0",
+    // 2026-12-06 exterior round: bluer sky (the official's sky-lit shadow
+    // reads R/B 0.78 on the sidewalk where ours sat 1.13; scale 2.3 -> 3.0
+    // and tint -> cool blue lifted the shadowed street to 0.96x while the
+    // per-material levers below pulled the bounce-fed facade down).
+    "RENDER_SKY_TINT=0.82 0.94 1.18",
+    "RENDER_SKY_HORIZON=0.5",
+    "RENDER_SKY_HTRANS=0.6",
+    "RENDER_SKY_FOCUS_DIM=0.999",
+    "RENDER_SKY_FOCUS_CONE=12",
+    "RENDER_EMISSION_SCALE=0.008",
+    "RENDER_SUN_AZ=-50",
+    "RENDER_SUN_EL=55",
+    "RENDER_SUN_INT=14",
+    // 2026-12-06: cooler sun. The old (1.03,0.85,0.70) gold pushed every
+    // sunlit surface warm (global R/B 1.175 vs the plate's 1.019; the
+    // sunlit terrace wood read R/B 1.69 vs 1.19). (1.00,0.92,0.84) + WB 0.6
+    // lands global R/B 1.046 at 480p.
+    "RENDER_SUN_TINT=1.00 0.92 0.84",
+    "RENDER_TONEMAP=aces",
+    "RENDER_DENOISE=1",
+    "RENDER_SATURATION=1.8",
+    // Plate 2 keeps more warmth: the plate reads R/B 1.108 (vs plate 1
+    // 1.019); gray-world 1.0 lands the frame at 1.09-1.10.
+    "RENDER_WB_STRENGTH=1.0",
+    "RENDER_SPLIT_KEY=sun",
+    "RENDER_SPLIT_WARM=0.04",
+    "RENDER_SPLIT_COOL=0",          // no extra blue in the shade
+    // Shadow fill (2026-11-28). Shadowed pixels are 87-94% indirect (Id), yet
+    // this rig scaled ALL depth>=1 contributions (sky ambient included) by
+    // 0.48 and ran AO at the 0.6 default, so the shaded side read ~9% dark vs
+    // the plate (480/320 abs: shadow p10 0.058 vs 0.067, p75 0.343 vs 0.399,
+    // mean 0.246 vs 0.272) while the sunlit side was 7% BRIGHTER (0.892 vs
+    // 0.835) — i.e. too much contrast, not a global exposure miss.
+    // A/B (480/320, adaptive off so energyGain=1): 0.52/0.50 lands shadow
+    // mean 0.259, p10 0.065, p75 0.359, global median 0.336 (was 0.319);
+    // 0.55/0.45 overshoots the lower mid (global P25 0.201 vs plate 0.163).
+    // Sunlight is untouched, so this only raises bounced/ambient light and
+    // adds no blue (SPLIT_COOL stays 0).
+    // 2026-12-06 exterior round: 0.52 -> 0.42 with the per-material
+    // RENDER_MAT_INDIRECT list below. The global number cannot be the only
+    // lever because the official splits shadow lighting by orientation:
+    // sky-facing pavement reads 0.83x of its plate while vertical bounce-fed
+    // walls read 1.87x. Bounce down globally, materials that are pure sky
+    // light back up per-material.
+    "RENDER_INDIRECT_SCALE=0.42",
+        // 2026-12-07 plate-2 pass: the deep terrace under the awning reads
+    // 0.58-0.70x of the official at AO 0.50 (probe A/B at 960p: AO 0.35
+    // lifts streetMid 0.65->0.82, tableFg stays; Paris_Table indirect
+    // 0.7->1.0 adds the rest: tableFg 0.58->0.81). Plate 1 keeps 0.50/0.7.
+    "RENDER_AO_STRENGTH=0.35",
+    // Daylight look: bloom off (the Clum>=1 threshold fires on the sunlit
+    // street and the multi-scale glow washed the lamps/signs), and the
+    // interior blocker fills the empty shell behind the windows.
+    "RENDER_BLOOM=0",
+    "RENDER_INTERIOR_BLOCKER=1",
+    // Street lamps off in daylight (the plate's lanterns are amber glass lit
+    // by ambient): dim the emission. The lantern hue now comes from the
+    // amber emission map decoded at gamma 2.2 (gpu_scene.cpp, 2026-11-29);
+    // the G/B lift finishes the match to the plate's lantern color
+    // (mean R/G 1.47, R/B 2.73 vs official 1.44 / 2.78). The old (1,2.3,8)
+    // compensated a pow5 crush that no longer exists.
+    "RENDER_LAMP_TINT=1.0 1.75 4.5",
+    "RENDER_LAMP_GAIN=0.15",
+    // Foliage (P0/P1, 2026-11-26): the leaf cards' material factor is white,
+    // so these now run PER PIXEL on the sampled albedo in the kernel (the
+    // factor-side version was a no-op on the neon-green texture). Measured
+    // against the plate's hanging baskets: ours sat 22% of pixels with
+    // G>0.6 vs the plate's 8% and were slightly LESS saturated (0.27 vs
+    // 0.35) — the plastic look is blown leaf highlights, not excess chroma.
+    // So: darken (0.45), restore chroma lost to 480p mip filtering (1.30;
+    // 1.5 measured marginally better at 480p but risks oversaturation at
+    // the 1080p delivery), mild cool tint. The 0.20 thin-sheet transmission
+    // switches canopy shadows to coverage-aware
+    // (T *= (1-alpha)+alpha*transmission per card), so filtered canopies
+    // self-shadow smoothly instead of leaking all the sun through
+    // mip-averaged "holes".
+    "RENDER_FOLIAGE_ALBEDO=0.32",
+    "RENDER_FOLIAGE_SAT=1.30",
+    "RENDER_FOLIAGE_TINT=0.90 0.97 1.08",
+    "RENDER_LEAF_TRANSMISSION=0.20",
+    // P3 foliage shading: cards are flat planes, so a low texture roughness
+    // gives one uniform sharp highlight per card and same-oriented normals
+    // make the canopy shade as a set of planes. Tilt the normal toward +Y,
+    // floor the roughness and halve the specular.
+    "RENDER_FOLIAGE_NORMAL_BEND=0.25",
+    "RENDER_FOLIAGE_ROUGH_MIN=0.55",
+    "RENDER_FOLIAGE_SPEC=0.50",
+    // P2 material fix (2026-11-27): the right lamp post and the hanging-basket
+    // bowl are the SAME Streetlight_Metal material (G-buffer metallic 0.99,
+    // rough 0.74), not Plantpots/UV. P0: their brightness is 87% indirect and
+    // Fresnel-grazing dominated, so a baseColor tint only moved 8%. 960/64 A/B
+    // vs the official plate: indirect scale 1.0 -> lamp 0.396 / basket 0.316,
+    // 0.6 -> 0.265/0.179, official 0.307/0.221; 0.72 hits both. The baseColor
+    // tint brings R/B 1.19 -> 1.35 (official post 1.30). Applied to rough
+    // metals only (metallic>0.9, roughness>0.6), CPU and GPU post paths.
+    // 2026-11-28: gain 0.68 -> 0.57. The shadow-fill change (INDIRECT 0.48 ->
+    // 0.52) lifted this 98%-indirect metal ~10%, landing it at +9% vs the plate
+    // (960/320 abs: 0.261 vs 0.239, 480/320 0.268 vs 0.248); 0.57 puts it back
+    // on target while the 0.72 rough-metal indirect scale is unchanged.
+    // 2026-12-06: 0.57 -> 0.50 with the cooler sun/sky (bowl masked ratio
+    // 1.17 -> 1.085 at 480/320).
+    "RENDER_STREETLIGHT_METAL_GAIN=0.50",
+    "RENDER_STREETLIGHT_METAL_TINT=1.02 0.96 0.86",
+    "RENDER_METAL_INDIRECT_SCALE=0.72",
+    // 2026-12-06 exterior round, per-material indirect/albedo (the generic
+    // RENDER_MAT_* levers in model.cpp). Zone forensics vs the plate:
+    //   MASTER_Wood_Painted3 (the green facade, 44% of the facade zone,
+    //     100% Id): 1.868x too bright -> 0.60 lands masked 0.90;
+    //   Balcony_Trims/Ornaments (topStrip 1.22-1.35x): 0.60/0.50;
+    //   Vespa body (masked 1.229x, washed blue): indirect 0.85 + spec 0.6
+    //     -> masked 1.059, R/B 0.467 vs 0.492, sat 0.454 vs 0.465;
+    //   Pavement_Cobblestone_Wet (sky-lit shadow, masked 0.833x): 1.15
+    //     -> 0.963;
+    //   Paris_Table_Terrace (sunlit wood, masked 1.373x): albedo 0.75 +
+    //     indirect 0.8 (weak response, accepted residual);
+    //   Awnings_Fabric (R/B 3.4 vs 2.41): cool-red tint (1.0,0.95,1.25),
+    //     partial fix (light hue, not albedo, dominates).
+    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.55;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:1.0;Pavement_Cobblestone_Wet:1.15",
+        // 2026-12-07 second 1920 pass (masked forensics on the final composite):
+    // sunlit plaza brick 1.355x (albedo 0.65), the window-glass street/sky
+    // reflection 3.3x the plate's near-black panes (spec lobe 0.35), terrace
+    // tables 1.197x (0.55), basket flowers 1.287x + oversaturated (0.6).
+    // facadeWood itself landed 0.990, vespaBody 1.020, basketBowl 1.014.
+    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.95,1.25;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
+    "RENDER_MAT_SPEC=Vespa:0.6;MASTER_Glass_Exterior:0.35",
+    // P0 texture filtering: the daylight path historically omitted these, so
+    // every street-level texture was sampled bilinear-only (aliasing at
+    // grazing angles, detail shimmer). Same chain the combined rigs use.
+    "RENDER_MIPMAP=1",
+    "RENDER_ANISO=4",
+    "RENDER_AO=1",
+    // P1 (2026-11-27): AO radius is calibrated on the 480x265 canvas; this
+    // scales it by height/265 so 960 proxies and the 1920 delivery see the
+    // same world footprint (README 13.15; 1920 was ~0.033 luma brighter).
+    // Deliberately daylight-only so the interior/combined calibs are untouched.
+    "RENDER_AO_RES_SCALE=1",
+    "RENDER_OIDN=1",
+    // MENU glass cover (MenuSign_02_Glass, id 47): in the standalone exterior
+    // there is no interior behind this small wall sign, so a dielectric glass
+    // (ior 1.5, opacity<0.99) transmits the HDRI sky and the pane glows bright
+    // blue/white — 3.19x the official plate (0.351 vs 0.110). Same root cause
+    // as the Q1 window fix (gpu_scene.cpp); windows are saved by the interior
+    // blocker, this sign is not. >=0.99 flips isDielectric false -> opaque dark
+    // panel (0.220), the closest match available without modeling a back face.
+    // Any value in (0,0.99) looks identical (Fresnel only sees ior), so 0.1 was
+    // the worst choice. specScale 0.3 keeps the dark panel from catching sky.
+    "RENDER_MENU_GLASS_SPEC=0.3",
+    "RENDER_MENU_GLASS_OPACITY=0.99",
+    // MENU chalkboard (MenuSign_01, id 48). It is 97% indirect-lit (AOV 480/64:
+    // Dd+Ds 0.3%, sunmask 0) yet renders 1.63x the plate (0.429 vs 0.263); the
+    // facade GI is over-bright. Scaling this material's first-hit indirect AOVs
+    // (CPU render.cpp / GPU trace kernel) lands the board at 0.260 vs 0.263
+    // without dimming the white lettering via albedo. Only this material moves.
+    "RENDER_MENU_SIGN_INDIRECT_SCALE=0.55",
+    // P2b (2026-11-27): the 2.0 detail re-injection over-sharpened the
+    // shadowed cobbles (1:1 white speckle) and the facade/awning vs the
+    // official plate. 960/64 + 1920/64 A/B: detail 0 lowers the cobble HF
+    // 18% (delivery-scale), facade 7%, awning 8%; global median
+    // 0.3646->0.3603 (official 0.3483). LOD 1.25 also softens but darkens the
+    // global median 0.025 (rejected). Detail 0 is the tone-neutral lever.
+    "RENDER_DENOISE_DETAIL=0",
+    "RENDER_DENOISE_DETAIL_SCALES=3",
+    "RENDER_DENOISE_DETAIL_DECAY=0.7",
+    "RENDER_DENOISE_NOISE_TARGET=0.12",
+    // 2026-11-26 recalibration on the NEW rig (neutral sky tint, blocker,
+    // lamps dimmed/amber, muted foliage): 480p/320spp base frames at four
+    // exposures, then TWO curve families fitted with the ENGINE's
+    // interpolation (Fritsch-Carlson cubic + Rec.601 luma):
+    //   - 7-knot Nelder-Mead against global stats + zone medians: matches the
+    //     medians but buys it with a flat 0.25-0.5 plateau (20% of pixels
+    //     collapse to one tone) — rejected;
+    //   - 1D quantile transport (render luma CDF -> plate luma CDF): smooth,
+    //     no degenerate segments. INSTALLED.
+    // Base-frame check (480p, split off): median 0.348/0.360,
+    // p10 0.077/0.083, p25 0.177/0.162, p75 0.603/0.603; zones cobble
+    // 0.753/0.777, awning 0.191/0.192, topStrip 0.355/0.320, vespa 0.248/0.364
+    // (vespa/facade residual is GI, not tone). Exposure unchanged at 0.65.
+    // 2026-12-07 exterior round: 16-point quantile transport fitted on the
+    // final 2048-spp delivery composite (exterior_curve_fit.py, relaxed
+    // expansion clamp 2.6 — the November plateau failure was a slope->0
+    // collapse; expansions are safe). Lands p10/p25/p50/p75/p90 on the
+    // denoised plate's 0.083/0.162/0.361/0.600/0.846 exactly.
+    // Plate 2 display curve: quantile transport (raw-official target,
+    // expansion clamp 3.2) fitted on the 2048-spp delivery composite.
+    "RENDER_CURVE=0.013,0.000 0.016,0.004 0.019,0.006 0.025,0.010 0.031,0.015 0.037,0.026 0.043,0.040 0.055,0.072 0.071,0.121 0.095,0.200 0.143,0.324 0.255,0.505 0.487,0.873 0.715,0.988 0.890,1.000 0.942,1.000",
+    // NEE area-light samples per rough hit (2026-12-01 A/B: 960x530, wavefront,
+    // adaptive off, 320 spp, same seed; steady-state wall 147.3s at K=4).
+    //   K=3 128.9s (-12.5%), K=2 109.5s (-25.7%) — NEE is 53% of kernel time
+    //   and scales linearly with K.
+    // Quality (scripts/quality_gate.py, ref=K4 + seed control): RSE ratio
+    // 0.99-1.01 in every sunmask zone (shadow 0.2015->0.2018 at K=2), global
+    // median -0.19%, fireflies 0.203->0.204%, pixel diffs BELOW the seed
+    // control. The only flagged item is the 862-px MENU-glass ROI (-1.28% vs
+    // control -0.47%), which cannot be NEE: that ROI is 97.8% indirect and its
+    // Dd share is 0.2%, and the shift is non-monotonic in K (-1.63% at K=3)
+    // => resampling noise; the ROI's 8-bit median alone moves 7% across
+    // identical-config seeds.
+    // This rig's lamps are dimmed (LAMP_GAIN 0.15, emission scale 0.008), so
+    // NEE carries little energy here; indoor presets keep the K=4 default.
+    "RENDER_NEE_K=2",
+    "RENDER_ADAPTIVE_SPP=1",
+    "RENDER_ADAPTIVE_MIN=48",
+    "RENDER_ADAPTIVE_THRESH=0.02",
+    "RENDER_ADAPTIVE_CHECK=8",
+    // 2026-12-06: MC-grain-matched delivery. The official plate carries
+    // hf_flat 0.0677 (its own Monte-Carlo noise on flat stone); our 2008-spp
+    // OIDN frame sits at 0.0507. Offline sweep on the delivery frame:
+    // grain 6/255 (luma^0.4 shaped, deterministic per-pixel hash so repost
+    // is byte-stable) lands hf 0.0691. Plate 2's plate is grainier still
+    // (0.1208) — its own rig entry gets a larger value.
+    "RENDER_GRAIN=6",
     nullptr,
 };
 
@@ -612,7 +890,7 @@ inline bool findScenePreset(const std::string& name, ScenePreset& out) {
     }
     if (name == "daylight") {
         // Official Bistro daylight exterior framing
-        // (reference/official_bistro_daylight.png). Camera is the 2026-11-25
+        // (reference/official_bistro_exterior1_daylight.png). Camera is the 2026-11-25
         // offline PnP resection (scripts/pnp_camera.py: 46/56 inliers,
         // 0.47px median, world-up/no-roll); qwantani_azm55 is the
         // yaw-rotated real-daylight HDRI. The rig is the archived pre-UV
@@ -632,6 +910,28 @@ inline bool findScenePreset(const std::string& name, ScenePreset& out) {
         out.skyFile  = "models/Bistro_v5_2/qwantani_azm55_4k.hdr";
         out.note     = "daylight exterior baseline (official PnP pose; 2026-11-26 exposure/curve recalibration on new rig)";
         out.rigEnv   = kDaylightRig;
+        return true;
+    }
+    if (name == "daylight2") {
+        // Official Bistro daylight exterior plate 2
+        // (reference/official_bistro_exterior2_daylight.png): the side street
+        // seen from the arcade side, terrace in the foreground. Camera is the
+        // 2026-12-06 offline PnP resection (scripts/pnp_camera.py, full 6-DOF
+        // seed: 25/30 inliers, 0.54px median, roll < 0.5 deg so world-up is
+        // kept). Shares the daylight rig (same sun/sky/material calibration as
+        // plate 1 — one scene, one lighting); its own display curve is fitted
+        // on the delivery composite (README 13.25).
+        out.camera.position  = float3(13.615148f, 2.221595f, 11.964417f);
+        out.camera.direction = float3(-0.750664f, -0.009096f, -0.660621f);
+        out.camera.up        = float3(0.0f, 1.0f, 0.0f);
+        out.camera.fov       = 38.0000f;
+        out.spp = 2048; out.width = 1920; out.height = 1061;  // official canvas
+        out.exposure = 0.65f;
+        out.maxDepth = 12;
+        out.modelFbx = "BistroExterior.fbx";
+        out.skyFile  = "models/Bistro_v5_2/qwantani_azm55_4k.hdr";
+        out.note     = "daylight exterior plate 2 (official PnP pose; own display curve/WB)";
+        out.rigEnv   = kDaylight2Rig;
         return true;
     }
     if (name == "exterior") {

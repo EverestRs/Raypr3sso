@@ -27,3 +27,6 @@ tmp_cleanup_report.md
 
 # ---- Python 字节码 ----
 __pycache__/
+
+# ---- 外景对齐轮工作目录（交付帧精选进 gallery/）----
+output_ext/

@@ -984,6 +984,77 @@ bool Model::importFbx(const std::string& model_folder,
                       << " on " << touched << " material(s)\n";
     }
 
+    // ---- Generic per-material levers (2026-12-06, exterior alignment) ----
+    // "RENDER_MAT_INDIRECT=Name:0.6;Name2:1.25" — semicolon list of
+    // substring:scale pairs applied MULTIPLICATIVELY to the first-hit
+    // indirect AOV scale (the same channel the MENU-sign lever uses; CPU
+    // render.cpp and GPU trace kernel both honor it). The exterior zone
+    // forensics showed the shaded facade (100% Id) reads 1.7x the official
+    // plate while the sky-lit sidewalk reads 0.83x — opposite directions,
+    // so no global INDIRECT_SCALE can fix both; per-material is the
+    // established lever.
+    // RENDER_MAT_ALBEDO=Name:gain or Name:r,g,b multiplies baseColorFactor
+    // (scalar or per-channel tint — the awning fabric needed a cool red,
+    // not just a darker one). RENDER_MAT_SPEC=Name:scale sets specularScale
+    // (whole lobe), mirroring the Streetlight_Metal pattern.
+    // Unset = byte-identical no-op.
+    {
+        auto parseMatList = [&](const char* env, auto&& apply) {
+            if (!env) return;
+            std::string spec(env);
+            size_t pos = 0;
+            while (pos < spec.size()) {
+                size_t semi = spec.find(';', pos);
+                std::string item = spec.substr(
+                    pos, semi == std::string::npos ? std::string::npos : semi - pos);
+                pos = semi == std::string::npos ? spec.size() : semi + 1;
+                size_t colon = item.rfind(':');
+                if (colon == std::string::npos || colon + 1 >= item.size()) continue;
+                std::string name = item.substr(0, colon);
+                // value list: one float (scalar) or up to three (r,g,b)
+                float vals[3] = {1.0f, 1.0f, 1.0f};
+                int nv = 0;
+                const char* vp = item.c_str() + colon + 1;
+                while (nv < 3 && vp && *vp) {
+                    char* endp = nullptr;
+                    vals[nv++] = std::strtof(vp, &endp);
+                    if (!endp || endp == vp) { --nv; break; }
+                    vp = (*endp == ',') ? endp + 1 : nullptr;
+                    if (!*item.c_str()) break;
+                }
+                if (nv == 0) continue;
+                int touched = 0;
+                for (auto& mat : m_materials) {
+                    if (mat.name.find(name) == std::string::npos) continue;
+                    apply(mat, vals, nv);
+                    ++touched;
+                }
+                std::cerr << "MAT lever '" << name << "' value=" << vals[0]
+                          << (nv > 1 ? ",..." : "") << " on " << touched
+                          << " material(s)\n";
+            }
+        };
+        parseMatList(std::getenv("RENDER_MAT_INDIRECT"),
+                     [](Material& mat, const float* v, int) { mat.indirectScale *= v[0]; });
+        parseMatList(std::getenv("RENDER_MAT_ALBEDO"),
+                     [](Material& mat, const float* v, int nv) {
+                         float3 m(nv > 2 ? v[0] : v[0], nv > 2 ? v[1] : v[0],
+                                  nv > 2 ? v[2] : v[0]);
+                         mat.baseColorFactor = mat.baseColorFactor * m;
+                     });
+        parseMatList(std::getenv("RENDER_MAT_SPEC"),
+                     [](Material& mat, const float* v, int) { mat.specularScale = v[0]; });
+        // Emissive gain: scales the (texture-baked) emission factor. The
+        // daylight rig dims everything with EMISSION_SCALE=0.008 for the
+        // lanterns; the plate-2 string bulbs need their own boost on top.
+        parseMatList(std::getenv("RENDER_MAT_EMISSIVE"),
+                     [](Material& mat, const float* v, int nv) {
+                         float3 g(nv > 2 ? v[0] : v[0], nv > 2 ? v[1] : v[0],
+                                  nv > 2 ? v[2] : v[0]);
+                         mat.emissionFactor = mat.emissionFactor * g;
+                     });
+    }
+
     // ---- Process meshes ----
     // Store emissive face indices per-material for later light object creation
     std::unordered_map<const Material*, std::vector<int>> emissiveFaceIds;

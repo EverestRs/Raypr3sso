@@ -791,6 +791,12 @@ void Photo::recompositeFinal() {
     // `repost` — no re-render needed for tone-curve iteration.
     if (const char* dumpEnv = std::getenv("RENDER_DUMP_COMPOSITE")) {
         if (dumpEnv[0]) {
+            // The sun matte is normally built later (right before the OIDN
+            // pass); compute it here when dumping so the archive carries it.
+            // Without it the repost path cannot rebuild sunliness and the
+            // sun-keyed split-tone silently falls back to the luma key,
+            // shifting R/B by ~0.02 on the exterior delivery.
+            if (splitKeySun && sunMask && sunliness.empty()) buildSunliness();
             mkdir(dumpEnv, 0755);
             std::string base = dumpEnv;
             std::ofstream f(base + "/composite.f32", std::ios::binary);
@@ -802,6 +808,11 @@ void Photo::recompositeFinal() {
             }
             f.write(reinterpret_cast<const char*>(buf.data()),
                     std::streamsize(buf.size() * sizeof(float)));
+            if (sunliness.size() == size) {
+                std::ofstream fs(base + "/sunliness.f32", std::ios::binary);
+                fs.write(reinterpret_cast<const char*>(sunliness.data()),
+                         std::streamsize(sunliness.size() * sizeof(float)));
+            }
             std::ofstream meta(base + "/meta.txt");
             meta << width << " " << height << " "
                  << exposure << " " << wbStrength << " " << saturationBoost << "\n";
