@@ -29,7 +29,7 @@ Q/E 升降、滚轮变焦，本地深度重投影跟手），停手后 960×540@
 | 浏览器实时查看（交互档 320×180@8spp + 深度重投影，WASD/QE/左键/滚轮） | 首帧约几秒（8spp+OIDN），交互源帧 300ms；JPEG 预览 50–190KB（960×540） |
 | 渐进精修（960×540 @128spp，OIDN 中间/终帧；浏览器默认关自适应） | 约 1 分钟级完整收敛（V100；取决于 OIDN 与 GPU 占用），spp/ETA 实时可见 |
 | FBX UV 修复（V 轴翻转） | 招牌/菜单文字方向正确（`gallery/uvfix_evidence.jpg`） |
-| 官方白天外景对齐（逐区域+逐材质+逐像素验收，README §13.25） | 2026-12-07 双图交付帧（原生 1920×1061）：图 1 median 0.345 vs 官方 0.349、p75/p90 命中到 ±0.002、blown 0.00% vs 0.02%、hf 0.072 vs 0.068（grain 匹配）、逐像素 MAE 0.116；掩蔽材质比值 facade 0.99 / Vespa 1.02 / lamp 金属 1.01；图 2 机位 PnP 解算 0.54px，median 0.118 vs 0.123、R/B 1.077 vs 1.108、MAE 0.102 |
+| 官方白天外景对齐（逐区域+逐材质+逐像素验收，README §13.25） | 2026-12-09 双图交付帧（原生 1920×1061）：图 1 median 0.344 vs 官方 0.349、p75/p90 命中、blown 0.00% vs 0.02%、hf 0.071 vs 0.068（grain 匹配）、MAE 0.1143；掩蔽材质 facade 0.99 / Vespa 1.02 / 橱窗 1.19（三轮从 3.3 修下）；图 2 机位 PnP 0.54px，median 0.122 vs 0.123、R/B 1.094 vs 1.108、facadeRight 0.84 / bottle 0.82（三轮重分配间接光后） |
 | 内景对齐（红墙/地板/中位亮度） | 旧 UV 基线：红墙 0.395 vs 官方 0.394，地板 -6%（rig 保留，UV 修复后待复核） |
 | 合并内外景浏览（双 FBX 同一 BVH，窗内外互通） | 3.9M 面 / 618 纹理，加载 ~1 分钟 |
 | 纹理 BC 压缩驻显存（内核软件解码） | 纹理显存 -80%（1.6GB），逐字节无损 |
@@ -1559,9 +1559,10 @@ env -u LD_LIBRARY_PATH RENDER_TOKEN=devtoken RENDER_SHOWCASE_MODEL=bistro-delive
 - `Pavement_Cobblestone_Wet` 阴影街面 0.833×→0.963×：indirect 1.15（与立面反向，证明全局 INDIRECT 无解）；
 - 全局：SKY_SCALE 2.3→3.0 + 冷天光 `0.82 0.94 1.18`、INDIRECT 0.52→0.42、SUN_TINT `(1.03,0.85,0.70)`→`(1.00,0.92,0.84)`、WB 0.5→0.7、SPLIT_WARM 0.08→0.04、streetlight gain 0.57→0.50、foliage albedo 0.45→0.32；
 - 二轮 1920 反馈：`Pavement_Brick` 0.65（日光广场砖 1.355×）、`MASTER_Glass_Exterior` spec 0.35（橱窗反光 3.3×官方近黑玻璃）、`Paris_Table` 0.55、`Foliage_Paris_Flowers` 0.6。
+- 三轮（2026-12-09）：橱窗亮斑的真凶不是镜面（spec 0.7→0.1 对掩蔽比值**零影响**），而是透过玻璃的**间接光**——`MASTER_Glass_Exterior` indirect 0.30 把 plate1 掩蔽比值 3.3→1.19、leftFacade 区 1.20→1.17，同时把 plate2 facadeRight 1.36→0.84（该区 78.5% 是同一块玻璃）。plate2 深露台：INDIRECT_SCALE 0.42→0.58（streetMid 0.68→0.81、bottle 0.71→0.91、flowerBox 0.54→0.65），并用 `MASTER_Wood_Painted3` 0.42 + `Awnings_Fabric` 0.55 两个逐材质补偿压回立面/雨棚底面避免过冲（awningTop 1.49→0.85）。雨棚 R/B：albedo B tint 1.25→1.6，2.43→2.31（官方 2.10）。
 - 太阳 el/az 网格（55-70°×-35~-65°）实测对 plate2 明暗不敏感——**否决**“官方太阳更高”假设；官方图 2 的深露台是灯串+曲线结构，非几何。
 
-**显示端（每图一条曲线）**：`scripts/exterior_curve_fit.py` 在交付合成图上做分位传输（放宽扩张钳位 2.6——11 月的平台失败是 slope→0 塌缩，>1 的扩张安全）。plate1 曲线把 p10/p25/p50/p75/p90 精确落在官方去噪 0.083/0.162/0.361/0.600/0.846；plate2 的官方分布对比度远大于 plate1（median 0.123、p90 0.873），其曲线中段需要 2.6 扩张。颗粒：官方图 1 hf_flat 0.0677 vs 交付 0.0507 → `RENDER_GRAIN=6`（离线扫 2-8/255 定标，命中 0.0691）；官方图 2 更糙（0.1208），plate2 的 grain 单独定标。
+**显示端（每图一条曲线）**：`scripts/exterior_curve_fit.py` 在交付合成图上做分位传输（放宽扩张钳位 2.6——11 月的平台失败是 slope→0 塌缩，>1 的扩张安全）。plate1 曲线把 p10/p25/p50/p75/p90 精确落在官方去噪 0.083/0.162/0.361/0.600/0.846；plate2 的官方分布对比度远大于 plate1（median 0.123、p90 0.873），其曲线中段需要 2.6 扩张。**分位传输只对齐全局 CDF，不保证分区**：三轮对 plate2 新合成复拟合的曲线虽然全局分位更准，MAE 反而 0.1042→0.1054、zone 整体被压低（facadeRight 0.91→0.80）——回滚到 round2 拟合曲线后 MAE/zone 双双更优。曲线选择以 MAE+zone 联合判定，而非分位命中。颗粒：官方图 1 hf_flat 0.0677 vs 交付 0.0507 → `RENDER_GRAIN=6`（离线扫 2-8/255 定标，命中 0.0691）；官方图 2 更糙（0.1208），plate2 的 grain 单独定标。
 
 **验收工具**：`scripts/exterior_compare.py`（全局 + 双图分区 + **真逐像素** MAE/RMSE/PSNR/容差占比，同画布不缩放）、`scripts/exterior_report.py`（sbs/标注/1:1 crop + HF/中频）、`scripts/zone_forensics.py`（gbuffer 材质掩蔽 × 官方同掩蔽像素的显示域对比）、`scripts/regen_daylight_baseline.py`（1920 基线 JSON 再生）。
 
@@ -1577,11 +1578,11 @@ env -u LD_LIBRARY_PATH RENDER_TOKEN=devtoken RENDER_SHOWCASE_MODEL=bistro-delive
 > 归档合成 + sunliness 可在不重渲的前提下复现同一帧。另：1920 进程内渲染在
 > 同一二进制、空闲 GPU 下跨进程逐字节可复现（两次独立渲染 sha256 相同，已验证）。
 
-- plate1（`gallery/delivery_exterior_p1_20261207.jpg`）：median 0.345（官方 0.349）、mean 0.401（0.404）、p10 0.071（0.074）、p25 0.152（0.155）、p75 0.604（0.606）、p90 0.864（0.865）、R/B 1.012（1.019）、sat 0.221（0.239）、blown 0.00%（0.02%）、hf_flat 0.0719（0.0677，grain 5）；分区比值 cobble 1.01 / facade 1.15 / leftFacade 1.25 / awning 1.11 / topStrip 1.04 / rightStreet 1.02 / basket 1.14 / vespa 0.79（掩蔽到车漆本体 1.02，区中位被树影边缘的阴影街面主导）；逐像素 MAE 0.116、PSNR 15.6dB、|Δluma|<0.05 38%。
-- plate2（`gallery/delivery_exterior_p2_20261207.jpg`）：median 0.118（官方 0.123）、mean 0.247（0.255）、p10 0.013（0.015）、p25 0.038（0.040）、p75 0.320（0.324）、p90 0.836（0.873）、R/B 1.077（1.108，WB 1.0）、sat 0.311（0.286）、blown 3.70%（3.67%）、hf_flat 0.1134（0.1208，grain 6）；逐像素 MAE 0.102、PSNR 15.2dB、|Δluma|<0.05 49%。分区：whiteBldg 0.85 / awningTop 1.11 / facadeRight 1.36，深露台侧 streetMid 0.75 / tableFg 0.77 / bottle 0.66 / flowerBox 0.52——阳篷遮蔽下的天光分配与官方存在结构性差（见已知残差）。
+- plate1（`gallery/delivery_exterior_p1_20261207.jpg`，2026-12-09 三轮终帧）：median 0.344（官方 0.349）、mean 0.401（0.404）、p10 0.072（0.074）、p25 0.152（0.155）、p75 0.604（0.606）、p90 0.865（0.865）、R/B 1.012（1.019）、sat 0.222（0.239）、blown 0.00%（0.02%）、hf_flat 0.0705（0.0677，grain 5）；分区比值 cobble 1.04 / facade 1.13 / leftFacade 1.17 / awning 1.14 / topStrip 1.02 / rightStreet 1.02 / basket 1.11 / vespa 0.78（掩蔽到车漆本体 1.02，区中位被树影边缘的阴影街面主导）；逐像素 MAE 0.1143、PSNR 15.78dB、|Δluma|<0.05 39.0%。
+- plate2（`gallery/delivery_exterior_p2_20261207.jpg`，2026-12-09 三轮终帧）：median 0.122（官方 0.123）、mean 0.242（0.255）、p10 0.009（0.015）、p25 0.042（0.040）、p75 0.302（0.324）、p90 0.846（0.873）、R/B 1.094（1.108，WB 1.0）、sat 0.314（0.286）、blown 3.89%（3.67%）、hf_flat 0.1174（0.1208，grain 6）；逐像素 MAE 0.1042、PSNR 15.05dB、|Δluma|<0.05 46.6%。分区：whiteBldg 0.97 / facadeRight 0.84 / awningTop 0.85 / tableFg 0.92 / bottle 0.82 / streetMid 0.76 / flowerBox 0.63 / bulb 0.51——阳篷下天光分配结构性差已收窄一半以上（bulb 区中位被压暗的窗面主导，灯核本身 0.9+）。
 - **逐像素残差的构成**：官方图自带 MC 颗粒（我们已用同强度 grain 匹配其统计，但噪声序列不同——逐像素差里约 0.04-0.06 是两幅独立噪声场叠加的本底）；其余集中在树影/藤影边缘与橱窗反光（GI 分布差异）。**位级一致不可能跨渲染器达成**；本轮把可系统化的部分（曝光/曲线/色偏/材质亮度/颗粒统计）全部对齐到官方分位，逐像素指标作为上限追踪。
 
-**已知残差（结构性，逐像素口径）**：① awning R/B 2.46 vs 2.10（官方织物阴影侧带蓝，albedo tint 收效有限）；② plate1 橱窗天光反射 patch（左立面掩蔽 3.3x，官方同位置近黑——SKY_SCALE 3.0 为阴影补光所迫，与玻璃反射互相拉扯；spec 0.35 已压半）；③ plate2 深露台整体 −20~−45%（阳篷下天光/灯串能量分布差异：`RENDER_MAT_EMISSIVE=Paris_StringLights:4/8` 实测对露台亮度 +1-2%，官方 bulb 的亮是曲线顶端而非发射，否决）；④ 树冠光斑结构（官方叶影更柔、我们的 sunfleck 更碎，影响 vespa/leftFacade 区中位）；⑤ 官方图自带 MC 颗粒，本帧以同强度独立噪声匹配其统计——逐像素本底差 ~0.04-0.06 无法归零，跨渲染器位级一致不可达。
+**已知残差（2026-12-09 三轮后）**：① awning R/B 2.31 vs 2.10（B tint 1.6 已收 0.12，剩余为织物光照色温差，albedo 侧无更多杠杆）；② plate2 flowerBox 0.63 / bulb 区 0.51（阳篷下天光分布；`RENDER_MAT_EMISSIVE=Paris_StringLights:4/8` 实测对露台亮度仅 +1-2%，官方 bulb 的亮是曲线顶端而非发射，否决；bulb 区中位由压暗的窗面主导，灯核本身 0.9+）；③ 树冠光斑结构（官方叶影更柔、我们的 sunfleck 更碎，影响 vespa 0.78/topStrip；`RENDER_SUN_SOFT` 全局软化会糊建筑硬边，否决）；④ 官方图自带 MC 颗粒，本帧以同强度独立噪声匹配其统计——逐像素本底差 ~0.04-0.06 无法归零，跨渲染器位级一致不可达。注：plate2 MAE 0.1019→0.1042 微升，但结构性分区（facadeRight 1.36→0.84、bottle 0.66→0.82、whiteBldg 0.85→0.97）大幅向官方收敛——MAE 由噪声本底主导，分区比值才是光照/色彩/材质对齐的度量。
 
 ## 许可证
 

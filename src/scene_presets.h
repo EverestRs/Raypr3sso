@@ -229,7 +229,7 @@ inline const char* const kCombinedRig[] = {
     // midtones the old combined S-curve crushed (0.4->0.27). Shared env.
     // 2026-12-07: browser exterior now carries the delivery curve1
     // (kDaylightRig); the indoor tier keeps its own exposure compensation.
-    "RENDER_CURVE=0.031,0.010 0.041,0.015 0.053,0.023 0.081,0.044 0.111,0.074 0.141,0.112 0.173,0.155 0.228,0.247 0.291,0.349 0.406,0.466 0.650,0.606 0.752,0.776 0.812,0.865 0.844,0.893 0.930,0.928 0.991,0.948",
+    "RENDER_CURVE=0.023,0.010 0.031,0.015 0.044,0.023 0.073,0.044 0.107,0.074 0.139,0.112 0.171,0.155 0.227,0.247 0.290,0.349 0.404,0.466 0.649,0.606 0.751,0.776 0.811,0.865 0.843,0.899 0.930,0.942 0.991,0.948",
     "RENDER_AO=1",
     // Delivery shadow fill: AO strength 0.50 and radius scaled to the
     // 480p-calibrated world footprint (README 13.15). Both encode-time env.
@@ -282,13 +282,13 @@ inline const char* const kCombinedRig[] = {
     // 2026-12-07 exterior round: the street's per-material indirect/albedo
     // fixes (load-time; these materials exist only on the exterior). Same
     // values as kDaylightRig; the combined interior is untouched.
-    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.55;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:0.7;Pavement_Cobblestone_Wet:1.15",
+    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.55;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:0.7;Pavement_Cobblestone_Wet:1.15;MASTER_Glass_Exterior:0.30",
         // 2026-12-07 second 1920 pass (masked forensics on the final composite):
     // sunlit plaza brick 1.355x (albedo 0.65), the window-glass street/sky
     // reflection 3.3x the plate's near-black panes (spec lobe 0.35), terrace
     // tables 1.197x (0.55), basket flowers 1.287x + oversaturated (0.6).
     // facadeWood itself landed 0.990, vespaBody 1.020, basketBowl 1.014.
-    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.95,1.25;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
+    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.92,1.6;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
     "RENDER_MAT_SPEC=Vespa:0.6;MASTER_Glass_Exterior:0.35",
     nullptr,
 };
@@ -452,13 +452,13 @@ inline const char* const kDaylightRig[] = {
     //     indirect 0.8 (weak response, accepted residual);
     //   Awnings_Fabric (R/B 3.4 vs 2.41): cool-red tint (1.0,0.95,1.25),
     //     partial fix (light hue, not albedo, dominates).
-    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.55;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:0.7;Pavement_Cobblestone_Wet:1.15",
+    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.55;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:0.7;Pavement_Cobblestone_Wet:1.15;MASTER_Glass_Exterior:0.30",
         // 2026-12-07 second 1920 pass (masked forensics on the final composite):
     // sunlit plaza brick 1.355x (albedo 0.65), the window-glass street/sky
     // reflection 3.3x the plate's near-black panes (spec lobe 0.35), terrace
     // tables 1.197x (0.55), basket flowers 1.287x + oversaturated (0.6).
     // facadeWood itself landed 0.990, vespaBody 1.020, basketBowl 1.014.
-    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.95,1.25;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
+    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.92,1.6;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
     "RENDER_MAT_SPEC=Vespa:0.6;MASTER_Glass_Exterior:0.35",
     // P0 texture filtering: the daylight path historically omitted these, so
     // every street-level texture was sampled bilinear-only (aliasing at
@@ -517,7 +517,7 @@ inline const char* const kDaylightRig[] = {
     // expansion clamp 2.6 — the November plateau failure was a slope->0
     // collapse; expansions are safe). Lands p10/p25/p50/p75/p90 on the
     // denoised plate's 0.083/0.162/0.361/0.600/0.846 exactly.
-    "RENDER_CURVE=0.031,0.010 0.041,0.015 0.053,0.023 0.081,0.044 0.111,0.074 0.141,0.112 0.173,0.155 0.228,0.247 0.291,0.349 0.406,0.466 0.650,0.606 0.752,0.776 0.812,0.865 0.844,0.893 0.930,0.928 0.991,0.948",
+    "RENDER_CURVE=0.023,0.010 0.031,0.015 0.044,0.023 0.073,0.044 0.107,0.074 0.139,0.112 0.171,0.155 0.227,0.247 0.290,0.349 0.404,0.466 0.649,0.606 0.751,0.776 0.811,0.865 0.843,0.899 0.930,0.942 0.991,0.948",
     // NEE area-light samples per rough hit (2026-12-01 A/B: 960x530, wavefront,
     // adaptive off, 320 spp, same seed; steady-state wall 147.3s at K=4).
     //   K=3 128.9s (-12.5%), K=2 109.5s (-25.7%) — NEE is 53% of kernel time
@@ -593,12 +593,20 @@ inline const char* const kDaylight2Rig[] = {
     // sky-facing pavement reads 0.83x of its plate while vertical bounce-fed
     // walls read 1.87x. Bounce down globally, materials that are pure sky
     // light back up per-material.
-    "RENDER_INDIRECT_SCALE=0.42",
+        // 2026-12-09 plate-2 third pass: the awning-shaded terrace needs more
+    // bounce than plate 1 (960p probe matrix): INDIRECT 0.42 -> 0.58 lifts
+    // streetMid 0.68 -> 0.87 / bottle 0.71 -> 1.04 / flowerBox 0.54 -> 0.76;
+    // the facade and the awning fabric are pulled back per-material so the
+    // global lift does not overshoot them (Wood_Painted3 0.55 -> 0.42 keeps
+    // facadeRight 1.03; Awnings_Fabric 0.55 keeps awningTop 0.95). Plate 1
+    // keeps 0.42 / 0.55 / no awning scale.
+    "RENDER_INDIRECT_SCALE=0.58",
         // 2026-12-07 plate-2 pass: the deep terrace under the awning reads
-    // 0.58-0.70x of the official at AO 0.50 (probe A/B at 960p: AO 0.35
-    // lifts streetMid 0.65->0.82, tableFg stays; Paris_Table indirect
-    // 0.7->1.0 adds the rest: tableFg 0.58->0.81). Plate 1 keeps 0.50/0.7.
-    "RENDER_AO_STRENGTH=0.35",
+    // 0.58-0.70x of the official at AO 0.50. Probe matrix at 480/960p:
+    // AO 0.35 -> 0.20 lifts bottle 0.66->0.81 / flowerBox 0.52->0.64 and
+    // keeps facadeRight flat with the glass-indirect lever (0.30) in the
+    // shared MAT_INDIRECT list. Plate 1 keeps 0.50.
+    "RENDER_AO_STRENGTH=0.20",
     // Daylight look: bloom off (the Clum>=1 threshold fires on the sunlit
     // street and the multi-scale glow washed the lamps/signs), and the
     // interior blocker fills the empty shell behind the windows.
@@ -666,13 +674,13 @@ inline const char* const kDaylight2Rig[] = {
     //     indirect 0.8 (weak response, accepted residual);
     //   Awnings_Fabric (R/B 3.4 vs 2.41): cool-red tint (1.0,0.95,1.25),
     //     partial fix (light hue, not albedo, dominates).
-    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.55;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:1.0;Pavement_Cobblestone_Wet:1.15",
+    "RENDER_MAT_INDIRECT=MASTER_Wood_Painted3:0.42;Balcony_Trims:0.6;Balcony_Ornaments:0.5;Vespa:0.85;Paris_Table:1.0;Pavement_Cobblestone_Wet:1.15;MASTER_Glass_Exterior:0.30;Awnings_Fabric:0.55",
         // 2026-12-07 second 1920 pass (masked forensics on the final composite):
     // sunlit plaza brick 1.355x (albedo 0.65), the window-glass street/sky
     // reflection 3.3x the plate's near-black panes (spec lobe 0.35), terrace
     // tables 1.197x (0.55), basket flowers 1.287x + oversaturated (0.6).
     // facadeWood itself landed 0.990, vespaBody 1.020, basketBowl 1.014.
-    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.95,1.25;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
+    "RENDER_MAT_ALBEDO=Paris_Table:0.50;Awnings_Fabric:1.0,0.92,1.6;Pavement_Brick:0.45;Foliage_Paris_Flowers:0.5",
     "RENDER_MAT_SPEC=Vespa:0.6;MASTER_Glass_Exterior:0.35",
     // P0 texture filtering: the daylight path historically omitted these, so
     // every street-level texture was sampled bilinear-only (aliasing at
