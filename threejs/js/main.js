@@ -195,21 +195,33 @@
       enabled: true,
       yaw: 0,
       pitch: 0,
+      // Camera roll around the view axis. The delivery preset cameras carry
+      // a non-world up (PnP solved basis; mostly a small forward tilt plus a
+      // tiny roll). Mouse look keeps roll, applySessionCamera derives it from
+      // the preset's up.
+      roll: 0,
       speed: 3.0,          // m/s（Shift ×2.5）
       keys: new Set(),
     };
+    camera.rotation.order = 'YXZ';   // yaw/pitch/roll decomposition for applyLook
     const PITCH_LIMIT = 1.48;            // ±85°
     const FOV_MIN = 20, FOV_MAX = 90;    // 与 FOV 滑条范围 (20..100) 对齐
     const LOOK_SENS = 0.0035;            // rad / px
     function applyLook() {
-      camera.rotation.set(look.pitch, look.yaw, 0, 'YXZ');
+      camera.rotation.set(look.pitch, look.yaw, look.roll, 'YXZ');
       camera.updateMatrixWorld();
-      dbg.lookState = [Number(look.yaw.toFixed(4)), Number(look.pitch.toFixed(4))];
+      // Keep `up` consistent with the rolled basis: cameraPayload ships it to
+      // the server (the renderer builds the camera basis from direction+up,
+      // so a rolled preview must send the rolled up, not (0,1,0)).
+      camera.up.set(0, 1, 0).applyEuler(camera.rotation).normalize();
+      dbg.lookState = [Number(look.yaw.toFixed(4)), Number(look.pitch.toFixed(4)),
+                       Number(look.roll.toFixed(4))];
     }
     function syncLookFromDirection(dir) {
       const d = dir.clone().normalize();
       look.pitch = Math.asin(Math.max(-1, Math.min(1, d.y)));
       look.yaw = Math.atan2(-d.x, -d.z);
+      look.roll = 0;
       applyLook();
     }
     // &warp=0 关闭本地重投影（回到旧的模糊帧回退；同时省掉深度下载）。
@@ -236,23 +248,67 @@
     // 采样 + OIDN 与 /image 终帧观感一致。
     const IDLE = { width: idleRes[0] || 960, height: idleRes[1] || 540,
                    sppBudget: 128, maxDepth: 6, neeK: 2, denoise: 1, progressive: 1 };
-    // ---- 交付模式（服务端 RENDER_SHOWCASE_MODEL=bistro-delivery）----
-    // 交互预览仍是渐进链；点“交付帧”才按静态交付的完整配置渲染：
-    // 独立外景 + daylight preset + 1920×1061 + 2048 自适应 spp + 单 chunk
-    // + CLI 降噪质量 2 + 同 seed。产出与 scripts/render_delivery_daylight.sh
-    // 一致（需要服务端以交付模式启动）。
+    // ---- 交付模式（服务端 RENDER_SHOWCASE_MODEL=bistro-*-delivery）----
+    // 交互预览仍是渐进链；点“交付帧”按静态交付的完整配置渲染：与静态帧
+    // 同一场景/rig/preset + 原生画布 + preset spp + 单 chunk + CLI 降噪
+    // 质量 2 + 同 seed。spp/maxDepth/NEE/adaptive 由服务端从 preset 下发
+    // （interior 4096spp/maxDepth16/no adaptive，daylight 2048 adaptive/
+    // maxDepth12），不再用外景的硬编码值。
     let deliveryMode = false;
     let deliveryRunning = false;
     let deliveryRenderId = null;
-    const deliveryRes = (params.get('deliveryRes') || '1920x1061')
-      .split('x').map(v => Math.max(16, parseInt(v, 10) || 0));
-    const deliverySpp = Math.max(1, parseInt(params.get('deliverySpp') || '2048', 10) || 2048);
+    let deliveryRes = (params.get('deliveryRes') || '0x0')
+      .split('x').map(v => Math.max(0, parseInt(v, 10) || 0));
+    // 0 = 等待服务端 preset 下发；URL &deliverySpp= 可调试覆盖。
+    let deliverySpp = Math.max(0, parseInt(params.get('deliverySpp') || '0', 10) || 0);
+    let deliveryDefaults = null;   // {preset,width,height,spp,maxDepth,neeK,adaptive…}
     const DELIVERY = {
       width: deliveryRes[0] || 1920, height: deliveryRes[1] || 1061,
-      sppBudget: deliverySpp, maxDepth: 12, neeK: 2, denoise: 1,
+      sppBudget: deliverySpp || 2048, maxDepth: 12, neeK: 0, denoise: 1,
       progressive: 0, fidelity: 1, denoiseQuality: 2,
-      adaptiveMin: 48, adaptiveCheck: 8, adaptiveThresh: 0.02
+      adaptiveMin: 0, adaptiveCheck: 8, adaptiveThresh: 0.02
     };
+    // Delivery previews keep the plate's native aspect (1920x1061), otherwise
+    // a 16:9 preview crops the delivered composition horizontally.
+    function plateHeight(width) {
+      if (!deliveryDefaults || !deliveryDefaults.width) return Math.max(16, Math.round(width * 9 / 16));
+      return Math.max(16, Math.round(width * deliveryDefaults.height / deliveryDefaults.width));
+    }
+    function applyDeliveryDefaults(d) {
+      if (!d || !d.width || !d.height) return;
+      deliveryDefaults = d;
+      if (deliverySpp <= 0) deliverySpp = d.spp || 2048;
+      DELIVERY.width = deliveryRes[0] || d.width;
+      DELIVERY.height = deliveryRes[1] || d.height;
+      DELIVERY.sppBudget = deliverySpp;
+      DELIVERY.maxDepth = d.maxDepth > 0 ? d.maxDepth : 12;
+      DELIVERY.neeK = d.neeK > 0 ? d.neeK : 0;
+      DELIVERY.adaptiveMin = d.adaptive ? (d.adaptiveMin || 48) : 0;
+      DELIVERY.adaptiveCheck = d.adaptiveCheck || 8;
+      DELIVERY.adaptiveThresh = d.adaptiveThresh || 0.02;
+      // Interactive previews use the same integrator depth + NEE K + OIDN
+      // quality as the plate, so lighting/GI match the delivered frame; only
+      // resolution and sample count are lower (interactive budget).
+      IDLE.maxDepth = DELIVERY.maxDepth;
+      DRAG.maxDepth = DELIVERY.maxDepth;
+      IDLE.neeK = 0;
+      DRAG.neeK = 0;
+      IDLE.fidelity = 1;
+      DRAG.fidelity = 1;
+      IDLE.denoiseQuality = 2;
+      DRAG.denoiseQuality = 2;
+      if (!params.has('idleRes')) {
+        IDLE.width = 960;
+        IDLE.height = plateHeight(960);
+      }
+      DRAG.width = 320;
+      DRAG.height = plateHeight(320);
+      deliverBtn.textContent = '交付帧 ' + deliverySpp + 'spp';
+      deliverHint.textContent = '静态交付 · ' + (d.preset || 'preset') +
+        ' · ' + DELIVERY.width + '×' + DELIVERY.height + ' · ' +
+        deliverySpp + 'spp' + (DELIVERY.adaptiveMin > 0 ? ' 自适应' : '') +
+        ' · maxDepth ' + DELIVERY.maxDepth;
+    }
     // 页面可覆盖显示曝光（&exposure=1.75）；缺省跟随 session preset
     const exposure = Math.max(0, parseFloat(params.get('exposure')) || 0);
     if (exposure > 0) { DRAG.exposure = exposure; IDLE.exposure = exposure; }
@@ -803,8 +859,28 @@
       camera.position.set(c.position[0], c.position[1], c.position[2]);
       camera.fov = c.fov;
       camera.updateProjectionMatrix();
-      syncLookFromDirection(
-        new THREE.Vector3(c.direction[0], c.direction[1], c.direction[2]));
+      // Preset cameras are not always world-up: the interior delivery plates
+      // were PnP-solved with a slightly tilted basis (up has a forward
+      // component and a small roll). Rebuild the exact basis with lookAt,
+      // then read it back as YXZ so mouse look continues from the same basis
+      // instead of snapping to a pure direction-derived yaw/pitch.
+      if (c.up) {
+        camera.up.set(c.up[0], c.up[1], c.up[2]).normalize();
+        const target = new THREE.Vector3(c.position[0], c.position[1], c.position[2])
+          .add(new THREE.Vector3(c.direction[0], c.direction[1], c.direction[2]));
+        camera.lookAt(target);
+        camera.rotation.reorder('YXZ');
+        look.yaw = camera.rotation.y;
+        look.pitch = camera.rotation.x;
+        look.roll = camera.rotation.z;
+        camera.updateMatrixWorld();
+        camera.up.set(0, 1, 0).applyEuler(camera.rotation).normalize();
+        dbg.lookState = [Number(look.yaw.toFixed(4)), Number(look.pitch.toFixed(4)),
+                         Number(look.roll.toFixed(4))];
+      } else {
+        syncLookFromDirection(
+          new THREE.Vector3(c.direction[0], c.direction[1], c.direction[2]));
+      }
       presetCam = c;
     }
     function goHome() {
@@ -835,9 +911,12 @@
     function setQuality(i) {
       qualityIdx = i;
       IDLE.width = QUALITIES[i].w;
-      IDLE.height = QUALITIES[i].h;
+      // Delivery plates keep their native aspect; the generic viewer uses the
+      // 16:9 tiers unchanged.
+      IDLE.height = (deliveryMode && deliveryDefaults)
+        ? plateHeight(QUALITIES[i].w) : QUALITIES[i].h;
       syncUrl();
-      panel.querySelectorAll('.re-q button')
+      qRow.querySelectorAll('button')
         .forEach((b, j) => b.classList.toggle('on', j === i));
       updateStats();
       if (serverReady) submitRender(IDLE);
@@ -876,19 +955,72 @@
       + rowHtml('方位', rangeHtml('re-in-sunaz', 0, 360, 1, sun ? sun.az : 90), 're-v-sunaz')
       + rowHtml('高度', rangeHtml('re-in-sunel', 0, 90, 1, sun ? sun.el : 12), 're-v-sunel')
       + rowHtml('强度', rangeHtml('re-in-sunint', 0, 100, 1, sun ? sun.int : 85), 're-v-sunint')
-      // 交付：仅交付模式显示（独立外景 + daylight preset，走静态交付配置）
+      // 交付：仅交付模式显示（服务端 showcase = 静态交付 plate）
       + '<div id="re-deliver-wrap" hidden><h4 style="margin-top:12px">交付</h4>'
       + '<div class="re-row"><button id="re-btn-deliver" style="flex:1;padding:6px 8px;'
       + 'border-radius:4px;border:1px solid rgba(96,165,250,.5);'
       + 'background:rgba(96,165,250,.2);color:#e2e8f0;cursor:pointer;'
-      + 'font:12px system-ui,sans-serif">交付帧 ' + deliverySpp + 'spp</button></div>'
-      + '<div class="re-row" style="margin-top:4px;color:#94a3b8;font-size:11px">'
-      + '独立外景 · daylight preset · ' + (deliveryRes[0] || 1920) + '×'
-      + (deliveryRes[1] || 1061) + '</div></div>';
+      + 'font:12px system-ui,sans-serif">交付帧'
+      + (deliverySpp > 0 ? ' ' + deliverySpp + 'spp' : '') + '</button></div>'
+      + '<div class="re-row" id="re-deliver-hint" style="margin-top:4px;'
+      + 'color:#94a3b8;font-size:11px">静态交付 plate · 等待 preset…</div>'
+      + '<div class="re-q" id="re-plates" hidden style="margin-top:6px"></div></div>';
     document.body.appendChild(panel);
     const deliverWrap = document.getElementById('re-deliver-wrap');
     const deliverBtn = document.getElementById('re-btn-deliver');
+    const deliverHint = document.getElementById('re-deliver-hint');
+    const platesRow = document.getElementById('re-plates');
     deliverBtn.addEventListener('click', toggleDelivery);
+    // Optional multi-plate launcher (`plates=interior1:9151,exterior1:9153`):
+    // each plate lives on its own server process (the rig is process-global).
+    // One server per visited plate keeps a full scene resident, so the launcher
+    // starts only what the operator asked for.
+    const PLATE_LABELS = {
+      interior1: '内景 1', interior2: '内景 2',
+      exterior1: '外景 1', exterior2: '外景 2'
+    };
+    // Plate id -> showcase scene id (the server rejects anything else with a
+    // 409 in delivery mode, and only auto-switches on that 409 — an unknown
+    // model id would fail with 400 instead).
+    const PLATE_MODELS = {
+      interior1: 'bistro-interior-delivery',
+      interior2: 'bistro-interior2-delivery',
+      exterior1: 'bistro-delivery',
+      exterior2: 'bistro-delivery2'
+    };
+    const platesParam = params.get('plates') || '';
+    function plateEntries() {
+      return platesParam.split(',')
+        .map(s => s.trim()).filter(Boolean)
+        .map(tok => {
+          const [id, port] = tok.split(':');
+          return { id, port: parseInt(port, 10) || 0 };
+        })
+        .filter(p => p.id && p.port > 0);
+    }
+    function syncPlateRow() {
+      if (!deliveryMode) return;
+      const list = plateEntries();
+      if (list.length <= 1) return;
+      platesRow.hidden = false;
+      platesRow.textContent = '';
+      list.forEach(p => {
+        const b = document.createElement('button');
+        b.textContent = PLATE_LABELS[p.id] || p.id;
+        b.classList.toggle('on', PLATE_MODELS[p.id] === model);
+        b.addEventListener('click', () => {
+          if (PLATE_MODELS[p.id] === model) return;
+          const u = new URL(base);
+          u.port = String(p.port);
+          const page = new URL(location.href);
+          page.searchParams.set('remote', u.origin);
+          page.searchParams.set('model', PLATE_MODELS[p.id] || 'bistro');
+          page.searchParams.set('plates', platesParam);
+          location.href = page.toString();
+        });
+        platesRow.appendChild(b);
+      });
+    }
     const qRow = panel.querySelector('.re-q');
     QUALITIES.forEach((q, j) => {
       const b = document.createElement('button');
@@ -1401,12 +1533,13 @@
       idleTimer = setTimeout(attempt, idleMs);
     }
 
-    // ---- 交付帧（独立外景 + daylight preset，静态交付同配置）----
+    // ---- 交付帧（服务端 showcase plate + 静态交付同配置）----
     function deliveryResetUi(message) {
       deliveryRunning = false;
       deliveryRenderId = null;
       look.enabled = true;
-      deliverBtn.textContent = '交付帧 ' + deliverySpp + 'spp';
+      deliverBtn.textContent = deliverySpp > 0
+        ? '交付帧 ' + deliverySpp + 'spp' : '交付帧';
       if (message) show(message);
     }
     function cancelDelivery() {
@@ -1444,15 +1577,14 @@
       show('交付渲染中 · ' + DELIVERY.width + '×' + DELIVERY.height +
            ' / ' + deliverySpp + 'spp（单帧，无中间帧）');
       setBar(null);
-      const deliveryExposure = autoExposure && autoExposure.base > 0
-        ? autoExposure.base : 0.65;
       postJson('/api/sessions/' + sessionId + '/home', {})
         .then((home) => {
           if (!home || home.status === 404) throw new Error('session');
-          const payload = Object.assign({}, DELIVERY, {
-            exposure: deliveryExposure,
-            resetAccumulation: 1
-          });
+          // /home restored the preset's EXACT camera + display values on the
+          // server (floats, not JSON round-trips). Do not send an exposure /
+          // camera here: the static plate's exposure is 0.85 for the interior
+          // and 0.65 for the exterior, and only the server knows it.
+          const payload = Object.assign({}, DELIVERY, { resetAccumulation: 1 });
           return postJson('/api/sessions/' + sessionId + '/render', payload);
         })
         .then((result) => {
@@ -1691,6 +1823,9 @@
               expSlider.value = autoExposure.base;
               expLabel.textContent = autoExposure.base.toFixed(1);
             }
+            // Delivery plate defaults (spp/canvas/depth/NEE/adaptive/aspect)
+            // ride the session JSON; apply them before the first refine submit.
+            if (deliveryMode) applyDeliveryDefaults(info.renderDefaults);
             setBar(0);
             show(model + ' ready');
             // 首帧由精修链负责；此前这里还会立即提交一帧拖动档，但 400ms
@@ -1979,6 +2114,7 @@
           if (deliveryMode) {
             sceneWrap.style.display = 'none';   // 交付模式只服务一个场景
             deliverWrap.hidden = false;
+            syncPlateRow();
           }
           show('loading ' + model);
           connect();

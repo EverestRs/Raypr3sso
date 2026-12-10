@@ -106,6 +106,18 @@ private:
     struct SessionInfo {
         std::string id;
         std::string modelId;
+        // Preset identity + render defaults for delivery-plate parity: the
+        // static delivery frames are produced by CLI presets whose spp /
+        // canvas / maxDepth / NEE K / adaptive budget are part of the look.
+        // The server publishes them so the browser's interactive chain and
+        // the "delivery frame" button submit exactly the preset's numbers
+        // instead of hardcoded exterior values.
+        std::string presetName;
+        int presetWidth = 1920, presetHeight = 1061;
+        int presetSpp = 0, presetMaxDepth = 16, presetNeeK = 4;
+        bool presetAdaptive = false;
+        int presetAdaptiveMin = 0, presetAdaptiveCheck = 8;
+        float presetAdaptiveThresh = 0.02f;
         uint64_t generation = 0;
         Camera camera;
         // Exact preset pose/config captured at session creation. The delivery
@@ -313,6 +325,8 @@ private:
                       std::string& contentType);
     std::string createSession(const std::string& body, int& status);
     std::string sessionStatus(const std::string& id, int& status);
+    // JSON object with the preset's delivery defaults (see SessionInfo).
+    static std::string renderDefaultsJson(const SessionInfo& session);
     std::string updateCamera(const std::string& id, const std::string& body, int& status);
     std::string submitRender(const std::string& id, const std::string& body, int& status);
     std::string cancelSession(const std::string& id, int& status);

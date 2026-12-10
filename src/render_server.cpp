@@ -58,6 +58,29 @@ std::string showcaseModelId() {
     return {};
 }
 
+// Delivery-mode scenes: each serves ONE static delivery plate, because the
+// plate rigs are process-global (load-time sky/lamp/material bakes plus the
+// encode-time curve/grain env). `bistro-interior-delivery` /
+// `bistro-interior2-delivery` are the two official Falcor interior plates
+// (BistroInterior_Wine.fbx, emissive-only rig); `bistro-delivery` /
+// `bistro-delivery2` are the two daylight exterior plates. Keeping them out
+// of the default mode avoids loading a scene under the combined rig and
+// silently diverging from the delivered frame.
+bool isDeliveryModelId(const std::string& id) {
+    return id == "bistro-delivery" || id == "bistro-delivery2" ||
+           id == "bistro-interior-delivery" || id == "bistro-interior2-delivery";
+}
+
+// Plates added after the combined look was calibrated. The default startup
+// rig loop skips these so it keeps installing exactly the historical
+// interior -> daylight -> combined sequence; their rigs are only installed
+// in RENDER_SHOWCASE_MODEL mode. (`bistro-delivery` stays in the legacy
+// sequence on purpose.)
+bool isNewDeliveryPlateId(const std::string& id) {
+    return id == "bistro-delivery2" || id == "bistro-interior-delivery" ||
+           id == "bistro-interior2-delivery";
+}
+
 // ---- Model whitelist (design 13) ----
 // Clients can only request these ids; folder paths are relative to the
 // server's working directory (start it from the repository root).
@@ -73,11 +96,24 @@ struct ModelSpec {
 
 const ModelSpec kModels[] = {
     {"sphere-test",     "ball",     true,  "",                   "",                   "", ""},
+    // Legacy default-loop order: `bistro-interior` then `bistro-delivery`
+    // installs the interior + daylight rigs before `bistro`'s combined rig,
+    // which is the environment the combined walk-in look was calibrated in.
+    // Do not reorder these two.
     {"bistro-interior", "interior", false, "models/Bistro_v5_2", "BistroInterior.fbx", "", "null"},
-    // Standalone daylight exterior = the static delivery scene. Kept BEFORE
-    // `bistro` so the default (unset RENDER_SHOWCASE_MODEL) startup rig loop
-    // still ends on kCombinedRig and the combined viewer is unchanged.
     {"bistro-delivery", "daylight", false, "models/Bistro_v5_2", "BistroExterior.fbx",
+     "", "models/Bistro_v5_2/qwantani_azm55_4k.hdr"},
+    // Static delivery plates added 2026-12-09. The two interior plates use
+    // the Wine FBX the presets' PnP cameras were solved on; the generic
+    // `bistro-interior` entry above loads the non-Wine shell for free
+    // browsing. These entries are skipped by the DEFAULT startup-rig loop
+    // (see run()) so they cannot add new keys to the combined environment;
+    // delivery mode installs exactly one of them.
+    {"bistro-interior-delivery",  "interior",  false, "models/Bistro_v5_2",
+     "BistroInterior_Wine.fbx", "", "null"},
+    {"bistro-interior2-delivery", "interior2", false, "models/Bistro_v5_2",
+     "BistroInterior_Wine.fbx", "", "null"},
+    {"bistro-delivery2", "daylight2", false, "models/Bistro_v5_2", "BistroExterior.fbx",
      "", "models/Bistro_v5_2/qwantani_azm55_4k.hdr"},
     {"bistro",          "bistro",   false, "models/Bistro_v5_2", "BistroInterior.fbx",
      "BistroExterior.fbx", "models/Bistro_v5_2/qwantani_azm55_4k.hdr"},
@@ -314,15 +350,15 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
     }
     // Delivery mode: only the configured showcase scene may be created (its
     // preset rig is the only one installed in this process). In the default
-    // mode the delivery scene is rejected — it would load under the combined
-    // rig and not match the static frame.
+    // mode every delivery plate is rejected — it would load under the
+    // combined rig and not match the static frame.
     const std::string showcase = showcaseModelId();
     if (!showcase.empty() && modelId != showcase) {
         status = 409;
         return "{\"error\":\"delivery_mode\",\"showcaseModel\":\"" +
                jsonEscape(showcase) + "\"}";
     }
-    if (showcase.empty() && modelId == "bistro-delivery") {
+    if (showcase.empty() && isDeliveryModelId(modelId)) {
         status = 409;
         return R"({"error":"delivery_mode_required"})";
     }
@@ -336,8 +372,8 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
     float entryMin[3] = {0.0f, 0.0f, 0.0f};
     float entryMax[3] = {0.0f, 0.0f, 0.0f};
     RigProfile indoorProf, outdoorProf;
+    ScenePreset preset;
     if (!presetName.empty()) {
-        ScenePreset preset;
         if (!findScenePreset(presetName, preset)) {
             status = 400;
             return R"({"error":"invalid_preset"})";
@@ -400,6 +436,26 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
     SessionInfo session;
     session.id = id;
     session.modelId = modelId;
+    // Preset render defaults: the static delivery frames are produced at the
+    // preset's canvas/spp/depth/NEE/adaptive budget, not at the browser's
+    // 960x540 preview values. Publish them so previews and the delivery
+    // button reproduce the delivered look on the same scene/rig.
+    session.presetName = presetName;
+    session.presetWidth = preset.width;
+    session.presetHeight = preset.height;
+    session.presetSpp = preset.spp;
+    session.presetMaxDepth = preset.maxDepth > 0 ? preset.maxDepth : 16;
+    if (const char* v = presetRigValue(preset.rigEnv, "RENDER_NEE_K"))
+        session.presetNeeK = std::max(1, int(std::strtof(v, nullptr)));
+    if (const char* v = presetRigValue(preset.rigEnv, "RENDER_ADAPTIVE_SPP"))
+        session.presetAdaptive = std::strtof(v, nullptr) > 0.0f;
+    if (const char* v = presetRigValue(preset.rigEnv, "RENDER_ADAPTIVE_MIN"))
+        session.presetAdaptiveMin = std::max(2, int(std::strtof(v, nullptr)));
+    if (const char* v = presetRigValue(preset.rigEnv, "RENDER_ADAPTIVE_CHECK"))
+        session.presetAdaptiveCheck = std::max(2, int(std::strtof(v, nullptr)));
+    if (const char* v = presetRigValue(preset.rigEnv, "RENDER_ADAPTIVE_THRESH"))
+        session.presetAdaptiveThresh = std::min(1.0f, std::max(1e-4f,
+            std::strtof(v, nullptr)));
     session.camera = camera;
     session.homeCamera = camera;
     session.config.exposure = exposure;
@@ -419,15 +475,35 @@ std::string RenderServer::createSession(const std::string& body, int& status) {
     // No CUDA calls in the constructor: buffers are allocated on first
     // render, on the GPU worker thread.
     session.wavefront = std::make_unique<WavefrontRenderContext>();
+    const std::string defaultsJson = renderDefaultsJson(session);
     sessions_.emplace(id, std::move(session));
 
     status = 201;
     std::string response = "{\"sessionId\":\"" + id + "\",\"model\":\"" + modelId +
-                           "\",\"state\":\"" + (ready ? "ready" : "loading") + "\"";
+                           "\",\"state\":\"" + (ready ? "ready" : "loading") +
+                           "\",\"preset\":\"" + jsonEscape(presetName) +
+                           "\",\"renderDefaults\":" + defaultsJson;
     if (!showcase.empty())
         response += ",\"showcaseModel\":\"" + jsonEscape(showcase) + "\"";
     response += "}";
     return response;
+}
+
+std::string RenderServer::renderDefaultsJson(const SessionInfo& session) {
+    std::ostringstream d;
+    d << "{\"preset\":\"" << jsonEscape(session.presetName) << "\""
+      << ",\"width\":" << session.presetWidth
+      << ",\"height\":" << session.presetHeight
+      << ",\"spp\":" << session.presetSpp
+      << ",\"maxDepth\":" << session.presetMaxDepth
+      << ",\"neeK\":" << session.presetNeeK
+      << ",\"adaptive\":" << (session.presetAdaptive ? "true" : "false")
+      << ",\"adaptiveMin\":" << session.presetAdaptiveMin
+      << ",\"adaptiveCheck\":" << session.presetAdaptiveCheck
+      << ",\"adaptiveThresh\":" << session.presetAdaptiveThresh
+      << ",\"exposure\":" << session.config.exposure
+      << "}";
+    return d.str();
 }
 
 void RenderServer::publishEvent(const std::string& sessionId, const std::string& event) {
@@ -490,9 +566,11 @@ double RenderServer::renderTimeoutSeconds() const {
     static const double value = [] {
         if (const char* env = std::getenv("RENDER_RENDER_TIMEOUT"))
             return std::max(5.0, std::strtod(env, nullptr));
-        // Delivery frames are one 2048-spp chunk (measured 1928 s on an idle
-        // V100); the default 10 min would cancel them. The env still wins.
-        if (showcaseModelId() == "bistro-delivery") return 14400.0;
+        // Delivery frames are one full-budget chunk (exterior 2048 adaptive
+        // spp measured 1928 s on an idle V100; interior 4096 spp 6767-8321 s
+        // for the two plates). The default 10 min would cancel them. The env
+        // still wins.
+        if (!showcaseModelId().empty()) return 14400.0;
         return 600.0;
     }();
     return value;
@@ -683,6 +761,8 @@ std::string RenderServer::sessionStatus(const std::string& id, int& status) {
          << ",\"focus\":" << session.camera.focus
          << ",\"coc\":" << session.camera.coc << "}"
          << ",\"state\":\"" << state << "\""
+         << ",\"preset\":\"" << jsonEscape(session.presetName) << "\""
+         << ",\"renderDefaults\":" << renderDefaultsJson(session)
          << ",\"exposure\":" << session.config.exposure
          << ",\"warmTint\":" << session.config.warmTint
          << ",\"saturationBoost\":" << session.config.saturationBoost
@@ -803,8 +883,12 @@ std::string RenderServer::submitRender(const std::string& id, const std::string&
         if (!evicted) break;
     }
     // NEE K 属于"每 sample 积分器质量参数"（设计 4.2）：变化即重置累积。
-    // 太阳同理（A3，radiance-affecting）。
-    const int effectiveNeeK = p.neeK > 0 ? p.neeK : defaultNeeK();
+    // 太阳同理（A3，radiance-affecting）。Preset default first: the interior
+    // delivery rig keeps K=4 (exterior rigs set RENDER_NEE_K=2), and the
+    // browser must not silently downgrade it to its old hardcoded 1/2.
+    const int effectiveNeeK = p.neeK > 0 ? p.neeK
+                             : session.presetNeeK > 0 ? session.presetNeeK
+                             : defaultNeeK();
     const bool resetArmed = armAccumulationResetLocked(session, p, effectiveNeeK,
                                                       sunChanged, generation);
     // A2: display-only change with the accumulation intact — if the chain
@@ -847,8 +931,8 @@ std::string RenderServer::parseRenderParams(const std::string& body, RenderParam
     // 0 = keep the session's display exposure
     if (jsonNumber(body, "exposure", value) && value > 0.0f && std::isfinite(value))
         p.exposure = value;
-    // NEE K（设计 17）：未指定=进程默认；有效范围 1..8（kernel 端同样钳制）。
-    if (jsonNumber(body, "neeK", value) && std::isfinite(value))
+    // NEE K（设计 17）：未指定/0 = 会话 preset 默认；有效范围 1..8。
+    if (jsonNumber(body, "neeK", value) && std::isfinite(value) && value > 0.0f)
         p.neeK = std::min(8, std::max(1, int(value)));
     // 降噪（设计 9"必要时开启降噪"）：精修链开，拖动档保持原始快速帧。
     if (jsonNumber(body, "denoise", value)) p.denoise = value != 0.0f;
@@ -1175,8 +1259,14 @@ void RenderServer::runRenderChunk(const ChunkTask& task, const RenderScheduler::
         job->progress().sampleBudget = task.spp;
         job->progress().averageSpp = double(accumulated);
         // Adaptive effective average (CLI parity): the delivery encode feeds
-        // this to the denoiser instead of the nominal budget.
-        const int effectiveSpp = std::max(1, int(std::llround(getLastGpuAvgSpp())));
+        // this to the denoiser instead of the nominal budget. With adaptive
+        // OFF this must be the CUMULATIVE accumulation, not this chunk's
+        // spp: a progressive preview's final chunk would otherwise feed 10
+        // spp to OIDN for a 128-spp image (and diverge from the static
+        // delivery's denoise).
+        const int effectiveSpp = task.adaptiveMin > 0
+            ? std::max(1, int(std::llround(getLastGpuAvgSpp())))
+            : std::max(1, accumulated);
 
         // 任务超时（设计 12/13）：链超过上限后不再续提交，状态记为 failed。
         if (chunkTimedOutLocked(task.renderId)) {
@@ -2094,7 +2184,14 @@ int RenderServer::run() {
     for (const auto& spec : kModels) {
         // Delivery mode installs ONLY the showcase scene's rig; the shared
         // env cannot represent two looks in one process (sky/lamp bake).
-        if (!showcase.empty() && spec.id != showcase) continue;
+        if (!showcase.empty()) {
+            if (spec.id != showcase) continue;
+        } else if (isNewDeliveryPlateId(spec.id)) {
+            // Default combined mode keeps the historical startup sequence
+            // (interior -> daylight -> combined). Skip the newly added plate
+            // rigs so they cannot leak extra keys into that environment.
+            continue;
+        }
         ScenePreset preset;
         if (findScenePreset(spec.preset, preset) && preset.rigEnv) {
             std::vector<std::string> installed;

@@ -76,6 +76,18 @@ inline RigProfile parseRigProfile(const char* const* rigEnv) {
     return p;
 }
 
+// Read one "NAME=VALUE" entry out of a rig list (nullptr when absent).
+// Shared by hosts that need a preset default the RenderConfig does not carry
+// (delivery plate spp/depth/NEE/adaptive publishing).
+inline const char* presetRigValue(const char* const* rigEnv, const char* name) {
+    if (!rigEnv || !name) return nullptr;
+    const size_t len = std::strlen(name);
+    for (const char* const* kv = rigEnv; *kv; ++kv)
+        if (std::strncmp(*kv, name, len) == 0 && (*kv)[len] == '=')
+            return *kv + len + 1;
+    return nullptr;
+}
+
 // ---- Calibrated rigs (values match the recorded delivery render logs) ----
 
 // Interior delivery (2026-09-14 render_20260914_100729.png): the delta sun
@@ -790,6 +802,12 @@ inline const char* const kDuskRig[] = {
 // the user set explicitly before launch is never overwritten; values
 // installed by an earlier preset application are refreshed, so switching
 // presets inside one session works. Returns the list installed (optional).
+//
+// Keys are NOT unset between applications: the render server's default
+// (combined walk-in) startup loop has historically installed the interior
+// and daylight rigs before kCombinedRig, and the delivered combined look was
+// calibrated with those values present. The delivery-plate processes install
+// exactly one rig (RENDER_SHOWCASE_MODEL), so they are not affected.
 inline void applyPresetRig(const ScenePreset& preset,
                            std::vector<std::string>* installed = nullptr) {
     // Env keys previously installed by a preset rig (owned = refreshable).

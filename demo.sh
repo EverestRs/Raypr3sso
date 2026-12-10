@@ -8,10 +8,20 @@ PORT=${PORT:-9151}
 WEB=${WEB:-8080}
 TOKEN=${TOKEN:-devtoken}
 MODEL=${MODEL:-bistro}          # bistro = 内外景合一 | bistro-interior = 纯内景
+                                # bistro-*-delivery = 静态交付 plate（逐 plate 进程）
 LOG=/tmp/raypr3sso_demo_server.log
 
+# A static delivery plate must run with RENDER_SHOWCASE_MODEL so the server
+# installs exactly that plate's rig (rigs are process-global). Other models
+# keep the default combined walk-in mode.
+SHOWCASE=""
+case "$MODEL" in
+  bistro-delivery|bistro-delivery2|bistro-interior-delivery|bistro-interior2-delivery)
+    SHOWCASE="$MODEL" ;;
+esac
+
 echo "== Raypr3sso demo =="
-echo "服务端端口 $PORT · 静态页端口 $WEB · 模型 $MODEL"
+echo "服务端端口 $PORT · 静态页端口 $WEB · 模型 $MODEL${SHOWCASE:+ · 交付 plate}"
 
 # ---- 1) GPU 预检（演示事故预防：显存被其他进程占用会白屏/失败）----
 if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -40,7 +50,8 @@ if ss -tln 2>/dev/null | grep -q ":$PORT "; then
   echo "端口 $PORT 已有服务在跑，直接复用"
 else
   # RENDER_OIDN=1：精修终帧 OIDN 降噪 + 启用自适应采样（见 README）
-  RENDER_TOKEN="$TOKEN" RENDER_OIDN=1 ./build/render_server 127.0.0.1 "$PORT" > "$LOG" 2>&1 &
+  RENDER_SHOWCASE_MODEL="$SHOWCASE" RENDER_TOKEN="$TOKEN" RENDER_OIDN=1 \
+    ./build/render_server 127.0.0.1 "$PORT" > "$LOG" 2>&1 &
   SRV=$!
 fi
 

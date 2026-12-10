@@ -316,6 +316,16 @@ kModels）：`sphere-test` / `bistro-interior`（纯内景）/ `bistro`（内外
 `scripts/e2e_p0_ui.py` / `scripts/e2e_p1_ui.py` / `scripts/e2e_p2_ui.py`
 （控制项交互验收；依赖同目录 `e2e_cdp_helper.py`）。
 
+**静态交付帧的实时浏览（2026-12-10）**：四张交付帧（内景 1/2、外景 1/2）
+各有独立场景与进程级 rig，浏览器预览与“交付帧”按钮按 plate 同步
+preset 的 spp/画布/maxDepth/NEE/adaptive、原生比例与 PnP 相机基向量：
+```bash
+./scripts/delivery_browser.sh interior1    # 或 interior2 / exterior1 / exterior2
+# 多 plate：./scripts/delivery_browser.sh interior1,exterior1（显存足够时）
+```
+细节与一致性边界见 §13.26。合并内外景漫游仍是默认入口，但它不是交付
+plate，不能与静态 PNG 逐像素比较。
+
 ### 第三步：渲染
 
 ```bash
@@ -1513,6 +1523,9 @@ env -u LD_LIBRARY_PATH RENDER_TOKEN=devtoken RENDER_SHOWCASE_MODEL=bistro-delive
 # 打开 threejs/index.html?token=devtoken —— 会自动切到 bistro-delivery
 ```
 默认（不设置 `RENDER_SHOWCASE_MODEL`）= 原合并内外景浏览模式。
+**2026-12-10 起**四个静态交付 plate（内景 1/2、外景 1/2）统一用
+`./scripts/delivery_browser.sh <plate>` 启动（一 plate 一进程，逐 plate 下发
+preset spp/maxDepth/NEE/adaptive 与原生比例机位，见 §13.26）。
 
 ### 13.24 内景交付帧对齐官方 Falcor 图（2026-12-05）
 
@@ -1583,6 +1596,35 @@ env -u LD_LIBRARY_PATH RENDER_TOKEN=devtoken RENDER_SHOWCASE_MODEL=bistro-delive
 - **逐像素残差的构成**：官方图自带 MC 颗粒（我们已用同强度 grain 匹配其统计，但噪声序列不同——逐像素差里约 0.04-0.06 是两幅独立噪声场叠加的本底）；其余集中在树影/藤影边缘与橱窗反光（GI 分布差异）。**位级一致不可能跨渲染器达成**；本轮把可系统化的部分（曝光/曲线/色偏/材质亮度/颗粒统计）全部对齐到官方分位，逐像素指标作为上限追踪。
 
 **已知残差（2026-12-09 三轮后）**：① awning R/B 2.31 vs 2.10（B tint 1.6 已收 0.12，剩余为织物光照色温差，albedo 侧无更多杠杆）；② plate2 flowerBox 0.63 / bulb 区 0.51（阳篷下天光分布；`RENDER_MAT_EMISSIVE=Paris_StringLights:4/8` 实测对露台亮度仅 +1-2%，官方 bulb 的亮是曲线顶端而非发射，否决；bulb 区中位由压暗的窗面主导，灯核本身 0.9+）；③ 树冠光斑结构（官方叶影更柔、我们的 sunfleck 更碎，影响 vespa 0.78/topStrip；`RENDER_SUN_SOFT` 全局软化会糊建筑硬边，否决）；④ 官方图自带 MC 颗粒，本帧以同强度独立噪声匹配其统计——逐像素本底差 ~0.04-0.06 无法归零，跨渲染器位级一致不可达。注：plate2 MAE 0.1019→0.1042 微升，但结构性分区（facadeRight 1.36→0.84、bottle 0.66→0.82、whiteBldg 0.85→0.97）大幅向官方收敛——MAE 由噪声本底主导，分区比值才是光照/色彩/材质对齐的度量。
+
+### 13.26 静态交付帧的逐 plate 实时浏览（2026-12-10）
+
+**目标**：浏览器里的实时预览和“交付帧”按钮，与 §13.24/§13.25 的四张静态交付帧（内景 1/2、外景 1/2）使用同一份场景、机位和显示标定，而不是合并场景的近似值。
+
+**为什么不是一个 `bistro` 场景直接改参数**：静态交付帧来自独立 CLI 进程——内景是 `BistroInterior_Wine.fbx` + 纯自发光 rig（无太阳/天空），外景是 `BistroExterior.fbx` + qwantani 日光 rig + `INTERIOR_BLOCKER`；内景两张各有自己的 WB/曲线，外景两张各有自己的 INDIRECT/AO/逐材质/曲线/grain。`RENDER_*` rig 是**进程级**的（天空/灯具/材质在加载期烘焙，曲线/grain/AO 在编码期读取），一个进程只能有一套。合并场景（双 FBX 同一 BVH）与独立交付场景的几何/遮挡/玻璃/灯具本来就不同，逐像素一致不可达。因此采用**一 plate 一进程**：每个进程用 `RENDER_SHOWCASE_MODEL` 只安装该 plate 的 preset rig，浏览器按需连接。
+
+**实现**：
+- `kModels` 新增四个交付场景：`bistro-interior-delivery`（preset `interior`，Wine）、`bistro-interior2-delivery`（`interior2`，Wine）、`bistro-delivery`（`daylight`，Exterior）、`bistro-delivery2`（`daylight2`，Exterior）。默认（未设 `RENDER_SHOWCASE_MODEL`）仍只服务合并内外景漫游；新 plate 的 rig 不参与默认启动序列，避免污染合并场景的既有标定（旧行为保持）。
+- 会话 JSON 新增 `preset` 与 `renderDefaults`（宽高、spp、maxDepth、NEE K、adaptive 四件套、曝光），值直接解析自 preset/rig。浏览器不再硬编码外景的 2048/12/K2：
+  - IDLE/DRAG 用同一 preset 的 maxDepth、NEE K、`RENDER_OIDN` 质量 2（`fidelity=1`）；预览分辨率按交付画布 1920×1061 的原生比例取（默认 960×531、拖动 320×177），不再用 16:9 裁切。
+  - 相机保留 preset 的完整基向量：内景两张 PnP 机位的 up 不是世界 up（带前倾分量与极小 roll）。旧客户端只用 direction 重建 yaw/pitch，实时画面与交付帧的相机基向量不完全相同；现在 `applySessionCamera` 用 `lookAt` 重建基向量并回读为 YXZ 的 yaw/pitch/roll，鼠标视角只改 yaw/pitch。
+  - 交付按钮先 `POST /home` 恢复服务端保存的精确相机/曝光/显示值，再按 `renderDefaults` 单 chunk 渲染（内景 4096spp / maxDepth 16 / 无自适应；外景 2048 自适应 / maxDepth 12 / K2），完成自动下载 PNG。
+- 启动器 `scripts/delivery_browser.sh <plate>[,<plate>...]`：按固定端口 9151–9154（内景 1/内景 2/外景 1/外景 2）逐个启动 `RENDER_SHOWCASE_MODEL` 服务与静态页；多 plate 时页面设置面板出现“内景 1 / 内景 2 / 外景 1 / 外景 2”切换。每个被访问的 plate 会常驻一份完整场景（内景 Wine ~15GB），16GB 卡一次只开一个，32GB+ 再考虑多选。`demo.sh` 的 `MODEL` 传四个交付 id 之一时也会自动进入对应交付模式。契约检查：`scripts/run_server_delivery_plates_check.sh`（四 plate 的 409/201、`renderDefaults`、启动 rig 序列、默认模式拒绝）。
+
+```bash
+./scripts/delivery_browser.sh interior1      # 内景交付帧 1（官方 Falcor 图 1）
+./scripts/delivery_browser.sh interior2      # 内景交付帧 2（吧台近景）
+./scripts/delivery_browser.sh exterior1      # 外景交付帧 1（街角）
+./scripts/delivery_browser.sh exterior2      # 外景交付帧 2（侧街咖啡座）
+./scripts/delivery_browser.sh interior1,exterior1   # 多 plate + 切换器（注意显存）
+```
+（端口固定 9151–9154；若默认 `./demo.sh` 已占用 9151，先停掉它，或用
+`PORT_BASE=9251 ./scripts/delivery_browser.sh ...` 换一组端口。）
+
+**一致性的边界（重要）**：
+- **交付按钮 vs 静态 PNG**：内景固定 spp、固定 seed、无自适应，服务端波前路径与 CLI 单体路径在固定 spp 下逐位一致（§13.16），同配置预期与 `output_gpu/interior_delivery/p1|p2/*_delivery.png` 逐字节一致（待 GPU 恢复后以 `md5sum` 复验一次；本轮开发环境的 NVML 驱动版本不匹配，未实跑 4096spp）。外景走自适应早停，服务端与 CLI 可能有极少数像素在阈值上分叉（§13.22 实测 5 px / 200 万像素，OIDN 会扩散到邻域），统计一致但不是 md5。两者都不影响观感验收。
+- **实时预览 vs 交付帧**：同 rig、同曲线/WB/grain/AO/材质、同 maxDepth/NEE/降噪质量，但预览是 960×531@128spp（拖动 320×177@8spp），噪声与 OIDN 细节必然不同；光照/色调/构图一致。用户一旦移动相机，画面就不再是交付机位。
+- 合并内外景漫游模式仍保留，但它不是交付 plate：模型/BVH/光照与独立交付场景不同，不能拿它和静态 PNG 做逐像素比较。
 
 ## 许可证
 
