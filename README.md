@@ -1622,9 +1622,34 @@ preset spp/maxDepth/NEE/adaptive 与原生比例机位，见 §13.26）。
 `PORT_BASE=9251 ./scripts/delivery_browser.sh ...` 换一组端口。）
 
 **一致性的边界（重要）**：
-- **交付按钮 vs 静态 PNG**：内景固定 spp、固定 seed、无自适应，服务端波前路径与 CLI 单体路径在固定 spp 下逐位一致（§13.16），同配置预期与 `output_gpu/interior_delivery/p1|p2/*_delivery.png` 逐字节一致（待 GPU 恢复后以 `md5sum` 复验一次；本轮开发环境的 NVML 驱动版本不匹配，未实跑 4096spp）。外景走自适应早停，服务端与 CLI 可能有极少数像素在阈值上分叉（§13.22 实测 5 px / 200 万像素，OIDN 会扩散到邻域），统计一致但不是 md5。两者都不影响观感验收。
+- **交付按钮 vs 静态 PNG（2026-12-10 实测，非推演）**：
+  - 外景 1（自适应 2048）：服务端交付渲染与 CLI 交付帧 **PNG sha256 逐字节一致**（`accd3ec0…`），显示前合成图也逐字节一致（`063b4fb7…`），ADAPTSTAT 两边同为 avg=2004.1/早停 2.2%。此前"自适应可能有像素分叉"的担心不成立——同 seed 下早停决策本身是确定的。
+  - 内景 2（固定 320spp 验证配置）：服务端与 CLI **sha256 一致**（`b1a6fbb…`），DENOISE 统计逐行相同。
+  - 验证过程中修掉一个真 bug：服务端把 payload 的 `adaptiveMin` 钳制为 `max(2,v)`，内景交付特意传的 0（关闭自适应）被静默改成开启（avg 181/320、energyGain 1.59 vs CLI 1.00，图像 mean 差 24/255）。已改为 ≤0=关闭。
+  - **会话 TTL 边界**：交付渲染 38-45 分钟，远超会话 TTL（默认 15 分钟）。没有浏览器 WS 挂着时，必须周期性地 GET 会话（或连 events WS）保活，否则 GC 会取消渲染、留下部分累积的假结果（曾观测到 904s"完成"的假象）。`RENDER_SESSION_TTL` 可调。
 - **实时预览 vs 交付帧**：同 rig、同曲线/WB/grain/AO/材质、同 maxDepth/NEE/降噪质量，但预览是 960×531@128spp（拖动 320×177@8spp），噪声与 OIDN 细节必然不同；光照/色调/构图一致。用户一旦移动相机，画面就不再是交付机位。
 - 合并内外景漫游模式仍保留，但它不是交付 plate：模型/BVH/光照与独立交付场景不同，不能拿它和静态 PNG 做逐像素比较。
+
+**预览加速（2026-12-10，交付同步的实测与优化）**：
+
+- **OIDN 运行时缓存**：`oidnRunRT` 过去每次调用都 `oidnNewDevice(CUDA)` + 重建
+  filter + 4 个 staging buffer——RT 权重每次重新上卡，~1s/chunk，是预览链编码侧
+  的最大开销。现在 device/filter/buffers 进程级持久、随画布增长，CPU device 同样
+  缓存；任何 CUDA 失败永久回退 CPU（语义不变）。
+- **OIDN D2D 直通**：GPU 预览路径原先每 chunk 跨 PCIe 四次（AOV 下载→上传进
+  OIDN→结果下载→再上传），新增 `oidnRunRTDevice` 全设备内中转。960×531 编码链
+  **1.03s → 0.57-0.75s/chunk**（denoise 1033→556ms）。
+- **GpuPostCtx 复用**：`postProcessGPU` 的 ~20 个 DevBuf（0.3KB/px）从每 chunk
+  cudaMalloc/Free 改为 thread_local 持久——即 §13.14 挂账的"跨 chunk 缓存"项。
+- **实测（V100，bistro-delivery）**：idle 960×531@128 首帧 **7.59→4.03s**、
+  总时长 42.4s 不变（GPU -bound）；drag 320×177@8 **2.02→0.84s**（客户端 drag 档
+  降为 maxDepth 6 + NEE K1：过渡帧由本地深度重投影跟手，停手后 idle 链按 preset
+  完整参数精修）；高清档可用：1280×708@128=62.7s、1920×1061@64=59.9s。
+- **交付一致性保护**：render payload 新增 `parity:1` → `Photo::cpuParity` 强制
+  CPU 显示链 + CPU OIDN 设备（CLI 逐字节路径），即使进程开了
+  `RENDER_POST_GPU/RENDER_OIDN_DEVICE=gpu`。浏览器"交付帧"按钮固定带该旗标；
+  实测 parity 输出与纯 CPU 服务**逐字节一致**（sha256 相同），非 parity 预览帧
+  与之不同（统计等价）。`?idleRes=` 自定义档位现在跟随 plate 原生宽高比。
 
 ## 许可证
 

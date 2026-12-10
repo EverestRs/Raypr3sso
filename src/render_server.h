@@ -267,6 +267,11 @@ private:
         // adaptive effective average spp (not the budget) for the encode, so
         // a delivery render matches the CLI output exactly.
         bool fidelity = false;
+        // Delivery-frame parity: force the CPU display chain + CPU OIDN for
+        // this render (see Photo::cpuParity) so the browser's "交付帧" stays
+        // byte-reproducible against the CLI even when preview acceleration
+        // (RENDER_POST_GPU / RENDER_OIDN_DEVICE=gpu) is on process-wide.
+        bool parity = false;
         int denoiseQuality = 0;   // 0 = server default (3)
         // Position-aware rig profile (resolved at submit from the camera
         // position; neutral defaults = "follow the startup env / CLI path").
@@ -292,6 +297,11 @@ private:
         int effectiveSpp = 0;
         bool denoise = false;
         bool fidelity = false;
+        // Delivery-frame parity: force the CPU display chain + CPU OIDN for
+        // this render (see Photo::cpuParity) so the browser's "交付帧" stays
+        // byte-reproducible against the CLI even when preview acceleration
+        // (RENDER_POST_GPU / RENDER_OIDN_DEVICE=gpu) is on process-wide.
+        bool parity = false;
         int denoiseQuality = 0;   // 0 = server default (3)
         bool progressive = false;
         bool emitCompleted = false;  // final chunk: publish render-completed
@@ -362,6 +372,11 @@ private:
         // Delivery fidelity (see ChunkTask): denoise with the CLI quality and
         // effective adaptive spp.
         bool fidelity = false;
+        // Delivery-frame parity: force the CPU display chain + CPU OIDN for
+        // this render (see Photo::cpuParity) so the browser's "交付帧" stays
+        // byte-reproducible against the CLI even when preview acceleration
+        // (RENDER_POST_GPU / RENDER_OIDN_DEVICE=gpu) is on process-wide.
+        bool parity = false;
         int denoiseQuality = 0;
         int adaptiveMin = 0, adaptiveCheck = 8;
         float adaptiveThresh = 0.02f;

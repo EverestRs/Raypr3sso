@@ -90,6 +90,11 @@ public:
     float splitWarm = 0.0f;   // highlight warmth  (>0)
     float splitCool = 0.0f;   // shadow coolness   (>0)
     bool  splitKeySun = false;
+    // Delivery parity: force the byte-identical CPU display chain (and the
+    // CPU OIDN device) even when RENDER_POST_GPU / RENDER_OIDN_DEVICE=gpu
+    // preview acceleration is enabled process-wide. The server sets this on
+    // the "delivery frame" render so it stays reproducible against the CLI.
+    bool  cpuParity = false;
     // P4d luma-band grade (RENDER_GRADE_BANDS): groups of 4 floats
     // [luma, gainR, gainG, gainB] sorted by luma; piecewise-linear in luma.
     // The 3D-LUT-style finishing pass fitted by scripts/make_lut_grade.py.

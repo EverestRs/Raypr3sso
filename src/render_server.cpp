@@ -939,6 +939,7 @@ std::string RenderServer::parseRenderParams(const std::string& body, RenderParam
     // Delivery fidelity: CLI denoise quality (2), effective adaptive spp, and
     // the console's exact denoise path. Off by default (server preview = 3).
     if (jsonNumber(body, "fidelity", value)) p.fidelity = value != 0.0f;
+    if (jsonNumber(body, "parity", value)) p.parity = value != 0.0f;
     if (jsonNumber(body, "denoiseQuality", value))
         p.denoiseQuality = std::min(3, std::max(1, int(value)));
     // 渐进链（批1）：几何 chunk 计划（2,4,8,16,...），首帧快、编码次数减半；
@@ -946,8 +947,15 @@ std::string RenderServer::parseRenderParams(const std::string& body, RenderParam
     if (jsonNumber(body, "progressive", value)) p.progressive = value != 0.0f;
     // 自适应逐像素采样（批2）：budget 花在需要的像素上。sanitize 要求
     // adaptiveMin < 每 chunk spp——几何计划下只有大 chunk 实际启用。
-    if (jsonNumber(body, "adaptiveMin", value))
-        p.adaptiveMin = std::min(4096, std::max(2, int(value)));
+    if (jsonNumber(body, "adaptiveMin", value)) {
+        // 0 (or less) = explicitly OFF — the interior delivery plates render
+        // fixed spp with no adaptive early-out, and the browser's delivery
+        // button sends adaptiveMin:0 for exactly that. Clamping it to 2
+        // silently turned adaptive ON and diverged from the CLI frame
+        // (measured: avg 181/320 spp, energyGain 1.59 vs CLI 1.00).
+        const int v = int(value);
+        p.adaptiveMin = v <= 0 ? 0 : std::min(4096, std::max(2, v));
+    }
     if (jsonNumber(body, "adaptiveCheck", value))
         p.adaptiveCheck = std::min(1024, std::max(2, int(value)));
     if (jsonNumber(body, "adaptiveThresh", value))
@@ -1154,6 +1162,7 @@ RenderServer::ChunkTask RenderServer::buildChunkTaskLocked(const std::string& id
     task.neeK = effectiveNeeK;
     task.denoise = p.denoise;
     task.fidelity = p.fidelity;
+    task.parity = p.parity;
     task.denoiseQuality = p.denoiseQuality;
     task.adaptiveMin = p.adaptiveMin;
     task.adaptiveCheck = p.adaptiveCheck;
@@ -1407,6 +1416,7 @@ RenderServer::EncodeJob RenderServer::makeEncodeJob(const ChunkTask& task, int a
     job.effectiveSpp = effectiveSpp;
     job.denoise = task.denoise;
     job.fidelity = task.fidelity;
+    job.parity = task.parity;
     job.denoiseQuality = task.denoiseQuality;
     job.progressive = task.progressive;
     job.emitCompleted = accumulated >= task.spp || task.reencode;
@@ -1488,6 +1498,7 @@ void RenderServer::encodePreview(const EncodeJob& job) {
                                ? job.effectiveSpp : job.accumulatedSpp;
     Photo photo;
     photo.allocate(width, height);
+    photo.cpuParity = job.parity;
     photo.exposure = job.config.exposure;
     photo.warmTint = job.config.warmTint;
     photo.saturationBoost = job.config.saturationBoost;

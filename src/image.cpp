@@ -85,7 +85,8 @@ void Photo::postProcess(int shadeOptions, int spp, int denoiseQuality) {
     // RENDER_POST_GPU=1: full CUDA mirror of this function (see image_gpu.h).
     // Statistical equivalence, NOT byte identity — the CPU path below stays
     // the default and keeps the byte-level regression standard.
-    if (gpuPostEnabled() && postProcessGPU(*this, shadeOptions, spp, denoiseQuality))
+    if (!cpuParity && gpuPostEnabled() &&
+        postProcessGPU(*this, shadeOptions, spp, denoiseQuality))
         return;
     // RENDER_SPP: offline backdoor — drive the SPP-adaptive gates from dumped
     // AOVs without re-rendering.
@@ -311,7 +312,7 @@ void Photo::runOidnPass(int denoiseQuality) {
         // (oidnRunRT: CUDA device with device-buffer staging and a
         // byte-identical CPU fallback — the prebuilt OIDN 2.2 package
         // ships libOpenImageDenoise_device_cuda).
-        if (oidnRunRT(color, albedo, normal, out, width, height)) {
+        if (oidnRunRT(color, albedo, normal, out, width, height, !cpuParity)) {
             oidnColor = out;
             fprintf(stderr, "OIDN: denoised %dx%d (RT filter, albedo+normal guides)\n", width, height);
             fflush(stderr);

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <vector>
 #include <chrono>
+#include <mutex>
 #ifdef RENDERER_HAS_OIDN
 #include <OpenImageDenoise/oidn.h>
 #endif
@@ -86,91 +87,166 @@ __device__ __forceinline__ float3 devLum3(const float4& c) {
 // OIDN: unified RT-filter run (RENDER_OIDN_DEVICE=cpu|gpu, see image_gpu.h)
 // ---------------------------------------------------------------------------
 #ifdef RENDERER_HAS_OIDN
-bool oidnRunRT(const std::vector<float>& color, const std::vector<float>& albedo,
-               const std::vector<float>& normal, std::vector<float>& out,
-               int width, int height) {
-    const size_t bytes = size_t(width) * height * 3 * sizeof(float);
+namespace {
+// Runtime caching: oidnNewDevice(CUDA) loads the RT network weights onto
+// the GPU, and the old code created a device + filter + 4 staging buffers
+// per call — ~1s per preview chunk, which dominated the encode thread and
+// pushed every preview's arrival ~1s later. The device, filter and buffers
+// persist for the process lifetime and only grow with the canvas; any
+// CUDA-side failure marks the cache broken and falls back to the CPU path
+// permanently (same semantics as the old per-call fallback). The CPU
+// device is cached too (creating it per chunk is pure overhead).
+struct OidnCache {
+    std::mutex mu;
+    OIDNDevice dev = nullptr;      // CUDA device
+    OIDNFilter flt = nullptr;
+    OIDNBuffer bc{}, ba{}, bn{}, bo{};
+    size_t bytes = 0;
+    bool broken = false;
+    OIDNDevice devCpu = nullptr;
+};
+OidnCache& oidnCache() { static OidnCache c; return c; }
+
+// Ensure dev/flt/buffers cover `bytes`. Caller holds mu.
+bool oidnEnsureGpu(OidnCache& C, size_t bytes) {
+    if (C.broken) return false;
+    if (C.flt && C.bytes >= bytes) return true;
+    if (C.flt) { oidnReleaseFilter(C.flt); C.flt = nullptr; }
+    for (OIDNBuffer* b : {&C.bc, &C.ba, &C.bn, &C.bo})
+        if (*b) { oidnReleaseBuffer(*b); *b = nullptr; }
+    if (!C.dev) {
+        C.dev = oidnNewDevice(OIDN_DEVICE_TYPE_CUDA);
+        if (!C.dev) { C.broken = true; return false; }
+        oidnCommitDevice(C.dev);
+        const char* err = nullptr;
+        if (oidnGetDeviceError(C.dev, &err) != OIDN_ERROR_NONE) {
+            fprintf(stderr, "OIDN: CUDA device commit failed (%s) — falling back to CPU\n",
+                    err ? err : "?");
+            fflush(stderr);
+            oidnReleaseDevice(C.dev); C.dev = nullptr; C.broken = true;
+            return false;
+        }
+    }
+    C.flt = oidnNewFilter(C.dev, "RT");
+    const bool okBufs = C.flt &&
+        (C.bc = oidnNewBuffer(C.dev, bytes)) && (C.ba = oidnNewBuffer(C.dev, bytes)) &&
+        (C.bn = oidnNewBuffer(C.dev, bytes)) && (C.bo = oidnNewBuffer(C.dev, bytes));
+    if (!okBufs) { C.broken = true; return false; }
+    C.bytes = bytes;
+    return true;
+}
+} // namespace
+
+// Device-side entry (preview path): color/albedo/normal/out are DEVICE
+// pointers. The old GPU path downloaded the AOVs to the host, re-uploaded
+// them into OIDN buffers, downloaded the result and re-uploaded it again —
+// four 12MB-scale crossings per chunk. This stages device-to-device only.
+// Returns false when the CUDA OIDN path is disabled/broken (the caller
+// falls back to the host entry).
+bool oidnRunRTDevice(const void* dColor, const void* dAlbedo, const void* dNormal,
+                     void* dOut, int width, int height) {
     const bool wantGpu = envIs("RENDER_OIDN_DEVICE", "gpu") ||
                          envIs("RENDER_OIDN_DEVICE", "cuda");
+    if (!wantGpu) return false;
+    const size_t bytes = size_t(width) * height * 3 * sizeof(float);
+    auto& C = oidnCache();
+    std::lock_guard<std::mutex> lock(C.mu);
+    if (!oidnEnsureGpu(C, bytes)) return false;
+    auto d2d = [&](OIDNBuffer dst, const void* src) {
+        return cudaMemcpy(oidnGetBufferData(dst), src, bytes,
+                          cudaMemcpyDeviceToDevice) == cudaSuccess;
+    };
+    if (!d2d(C.bc, dColor) || !d2d(C.ba, dAlbedo) || !d2d(C.bn, dNormal)) {
+        C.broken = true;
+        fprintf(stderr, "OIDN: CUDA D2D staging failed — falling back\n");
+        fflush(stderr);
+        return false;
+    }
+    oidnSetFilterImage(C.flt, "color",  C.bc, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+    oidnSetFilterImage(C.flt, "albedo", C.ba, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+    oidnSetFilterImage(C.flt, "normal", C.bn, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+    oidnSetFilterImage(C.flt, "output", C.bo, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+    oidnSetFilterBool(C.flt, "hdr", true);
+    oidnCommitFilter(C.flt);
+    oidnExecuteFilter(C.flt);
+    const char* err = nullptr;
+    if (oidnGetDeviceError(C.dev, &err) != OIDN_ERROR_NONE) {
+        C.broken = true;
+        fprintf(stderr, "OIDN: CUDA D2D filter failed (%s) — falling back\n", err ? err : "?");
+        fflush(stderr);
+        return false;
+    }
+    cudaDeviceSynchronize();
+    if (cudaMemcpy(dOut, oidnGetBufferData(C.bo), bytes,
+                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        C.broken = true;
+        return false;
+    }
+    return true;
+}
+
+bool oidnRunRT(const std::vector<float>& color, const std::vector<float>& albedo,
+               const std::vector<float>& normal, std::vector<float>& out,
+               int width, int height, bool allowGpu) {
+    const size_t bytes = size_t(width) * height * 3 * sizeof(float);
+    const bool wantGpu = allowGpu && (envIs("RENDER_OIDN_DEVICE", "gpu") ||
+                                      envIs("RENDER_OIDN_DEVICE", "cuda"));
 
     if (wantGpu) {
-        OIDNDevice dev = oidnNewDevice(OIDN_DEVICE_TYPE_CUDA);
-        if (dev) {
-            oidnCommitDevice(dev);
-            const char* err = nullptr;
-            if (oidnGetDeviceError(dev, &err) == OIDN_ERROR_NONE) {
-                // The CUDA backend cannot dereference plain malloc'd host
-                // memory ("image data not accessible by the device") — stage
-                // through OIDN device buffers and cudaMemcpy in/out. UVA makes
-                // the device pointers addressable from the runtime context.
-                OIDNFilter flt = oidnNewFilter(dev, "RT");
-                OIDNBuffer bc = oidnNewBuffer(dev, bytes);
-                OIDNBuffer ba = oidnNewBuffer(dev, bytes);
-                OIDNBuffer bn = oidnNewBuffer(dev, bytes);
-                OIDNBuffer bo = oidnNewBuffer(dev, bytes);
-                if (flt && bc && ba && bn && bo) {
-                    if (cudaMemcpy(oidnGetBufferData(bc), color.data(), bytes,
-                                   cudaMemcpyHostToDevice) == cudaSuccess &&
-                        cudaMemcpy(oidnGetBufferData(ba), albedo.data(), bytes,
-                                   cudaMemcpyHostToDevice) == cudaSuccess &&
-                        cudaMemcpy(oidnGetBufferData(bn), normal.data(), bytes,
-                                   cudaMemcpyHostToDevice) == cudaSuccess) {
-                        oidnSetFilterImage(flt, "color",  bc, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-                        oidnSetFilterImage(flt, "albedo", ba, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-                        oidnSetFilterImage(flt, "normal", bn, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-                        oidnSetFilterImage(flt, "output", bo, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
-                        oidnSetFilterBool(flt, "hdr", true);
-                        oidnCommitFilter(flt);
-                        oidnExecuteFilter(flt);
-                        err = nullptr;
-                        if (oidnGetDeviceError(dev, &err) == OIDN_ERROR_NONE) {
-                            cudaDeviceSynchronize();
-                            if (cudaMemcpy(out.data(), oidnGetBufferData(bo), bytes,
-                                           cudaMemcpyDeviceToHost) == cudaSuccess) {
-                                fprintf(stderr, "OIDN device: CUDA (device-buffer staging)\n");
-                                fflush(stderr);
-                                oidnReleaseFilter(flt);
-                                oidnReleaseBuffer(bc); oidnReleaseBuffer(ba);
-                                oidnReleaseBuffer(bn); oidnReleaseBuffer(bo);
-                                oidnReleaseDevice(dev);
-                                return true;
-                            }
-                            fprintf(stderr, "OIDN: CUDA result copy failed — falling back to CPU\n");
-                        } else {
-                            fprintf(stderr, "OIDN: CUDA filter failed (%s) — falling back to CPU\n",
-                                    err ? err : "?");
-                        }
-                    } else {
-                        fprintf(stderr, "OIDN: CUDA staging failed — falling back to CPU\n");
+        auto& C = oidnCache();
+        std::lock_guard<std::mutex> lock(C.mu);
+        if (oidnEnsureGpu(C, bytes)) {
+            // The CUDA backend cannot dereference plain malloc'd host
+            // memory ("image data not accessible by the device") — stage
+            // through OIDN device buffers. UVA makes the device pointers
+            // addressable from the runtime context.
+            if (cudaMemcpy(oidnGetBufferData(C.bc), color.data(), bytes,
+                           cudaMemcpyHostToDevice) == cudaSuccess &&
+                cudaMemcpy(oidnGetBufferData(C.ba), albedo.data(), bytes,
+                           cudaMemcpyHostToDevice) == cudaSuccess &&
+                cudaMemcpy(oidnGetBufferData(C.bn), normal.data(), bytes,
+                           cudaMemcpyHostToDevice) == cudaSuccess) {
+                oidnSetFilterImage(C.flt, "color",  C.bc, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+                oidnSetFilterImage(C.flt, "albedo", C.ba, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+                oidnSetFilterImage(C.flt, "normal", C.bn, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+                oidnSetFilterImage(C.flt, "output", C.bo, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
+                oidnSetFilterBool(C.flt, "hdr", true);
+                oidnCommitFilter(C.flt);
+                oidnExecuteFilter(C.flt);
+                const char* err = nullptr;
+                if (oidnGetDeviceError(C.dev, &err) == OIDN_ERROR_NONE) {
+                    cudaDeviceSynchronize();
+                    if (cudaMemcpy(out.data(), oidnGetBufferData(C.bo), bytes,
+                                   cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        fprintf(stderr, "OIDN device: CUDA (device-buffer staging)\n");
+                        fflush(stderr);
+                        return true;
                     }
+                    fprintf(stderr, "OIDN: CUDA result copy failed — falling back to CPU\n");
                 } else {
-                    fprintf(stderr, "OIDN: CUDA buffer/filter allocation failed — falling back to CPU\n");
+                    fprintf(stderr, "OIDN: CUDA filter failed (%s) — falling back to CPU\n",
+                            err ? err : "?");
                 }
-                if (flt) oidnReleaseFilter(flt);
-                if (bc) oidnReleaseBuffer(bc);
-                if (ba) oidnReleaseBuffer(ba);
-                if (bn) oidnReleaseBuffer(bn);
-                if (bo) oidnReleaseBuffer(bo);
+                C.broken = true;
             } else {
-                fprintf(stderr, "OIDN: CUDA device commit failed (%s) — falling back to CPU\n",
-                        err ? err : "?");
+                fprintf(stderr, "OIDN: CUDA staging failed — falling back to CPU\n");
+                C.broken = true;
             }
-            oidnReleaseDevice(dev);
-        } else {
-            const char* err = nullptr;
-            oidnGetDeviceError(nullptr, &err);
-            fprintf(stderr, "OIDN: CUDA device unavailable (%s) — falling back to CPU\n",
-                    err ? err : "?");
+            fflush(stderr);
         }
-        fflush(stderr);
     }
 
     // CPU device — the historical shared-image path (byte-identical default).
-    OIDNDevice dev = oidnNewDevice(OIDN_DEVICE_TYPE_CPU);
-    if (!dev) return false;
-    oidnCommitDevice(dev);
+    auto& C = oidnCache();
+    std::lock_guard<std::mutex> lock(C.mu);
+    if (!C.devCpu) {
+        C.devCpu = oidnNewDevice(OIDN_DEVICE_TYPE_CPU);
+        if (!C.devCpu) return false;
+        oidnCommitDevice(C.devCpu);
+    }
     fprintf(stderr, "OIDN device: CPU\n"); fflush(stderr);
-    OIDNFilter flt = oidnNewFilter(dev, "RT");
+    OIDNFilter flt = oidnNewFilter(C.devCpu, "RT");
+    if (!flt) return false;
     oidnSetSharedFilterImage(flt, "color",  (void*)color.data(),  OIDN_FORMAT_FLOAT3, width, height, 0, 3*sizeof(float), 0);
     oidnSetSharedFilterImage(flt, "albedo", (void*)albedo.data(), OIDN_FORMAT_FLOAT3, width, height, 0, 3*sizeof(float), 0);
     oidnSetSharedFilterImage(flt, "normal", (void*)normal.data(), OIDN_FORMAT_FLOAT3, width, height, 0, 3*sizeof(float), 0);
@@ -179,10 +255,9 @@ bool oidnRunRT(const std::vector<float>& color, const std::vector<float>& albedo
     oidnCommitFilter(flt);
     oidnExecuteFilter(flt);
     const char* err = nullptr;
-    const bool ok = oidnGetDeviceError(dev, &err) == OIDN_ERROR_NONE;
+    const bool ok = oidnGetDeviceError(C.devCpu, &err) == OIDN_ERROR_NONE;
     if (!ok) fprintf(stderr, "OIDN error: %s\n", err ? err : "?");
     oidnReleaseFilter(flt);
-    oidnReleaseDevice(dev);
     return ok;
 }
 #endif // RENDERER_HAS_OIDN
@@ -1135,11 +1210,24 @@ bool gpuOidn(Photo& photo, GpuPostCtx& ctx, int denoiseQuality, bool& oidnHostOk
     const bool oidnOn = envFlag1("RENDER_OIDN");
     if (oidnOn && denoiseQuality >= 2) {
         if (!ctx.colorG.alloc(n * 12) || !ctx.albedoG.alloc(n * 12) ||
-            !ctx.normalG.alloc(n * 12))
+            !ctx.normalG.alloc(n * 12) || !ctx.oidnG.alloc(n * 12))
             return false;
         kOIDNPack<<<ceilDiv(n, TPB), TPB>>>(
             ctx.A[0], ctx.A[1], ctx.A[2], ctx.A[3], ctx.EM, ctx.G, (int)n,
             (float*)ctx.colorG.p, (float*)ctx.albedoG.p, (float*)ctx.normalG.p);
+        // Device-direct staging first: the host path crossed PCIe four
+        // times per chunk (download AOVs, upload to OIDN, download the
+        // result, re-upload). oidnRunRTDevice keeps it on the card.
+        if (oidnRunRTDevice(ctx.colorG.p, ctx.albedoG.p, ctx.normalG.p,
+                            ctx.oidnG.p, ctx.width, ctx.height)) {
+            photo.oidnColor.assign(n * 3, 0.0f);   // sized for oidnUsed;
+                                                   // writeback fills it
+            oidnHostOk = true;
+            fprintf(stderr, "OIDN: denoised %dx%d (RT filter, D2D staging)\n",
+                    ctx.width, ctx.height);
+            fflush(stderr);
+            return true;
+        }
         std::vector<float> color(n * 3), albedo(n * 3), normal(n * 3), out(n * 3);
         CUDA_CHECK(cudaMemcpy(color.data(),  ctx.colorG.p,  n * 12, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(albedo.data(), ctx.albedoG.p, n * 12, cudaMemcpyDeviceToHost));
@@ -1602,23 +1690,40 @@ bool postProcessGPU(Photo& photo, int shadeOptions, int spp, int denoiseQuality)
         !photo.radiance_Is || !photo.Gbuffer)
         return false;
 
-    GpuPostCtx ctx;
+    // The context (and with it every DevBuf) persists across calls on the
+    // encode thread: the old per-call construction cudaMalloc'd ~20 buffers
+    // (~0.3 KB/px) and freed them again at every chunk — the README's
+    // known "cross-chunk caching" follow-up. DevBuf only grows, so a
+    // resolution change reallocates at most once; per-call state below is
+    // reset explicitly.
+    static thread_local GpuPostCtx ctx;
     ctx.width = photo.width;
     ctx.height = photo.height;
     ctx.n = size_t(photo.width) * photo.height;
+    ctx.sppEff = 0;
+    ctx.hasEmission = false;
+    ctx.hasSunMask = false;
+    ctx.sunlinessReady = false;
+    ctx.denoised = false;
+    ctx.lumScale = 1.0f;
+    ctx.rawLumMean = 0.0f;
     const auto t0 = std::chrono::steady_clock::now();
     auto msOf = [](const std::chrono::steady_clock::time_point& a,
                    const std::chrono::steady_clock::time_point& b) {
         return std::chrono::duration<float, std::milli>(b - a).count();
     };
 
-    cudaDeviceProp prop{};
-    int devId = 0;
-    cudaGetDevice(&devId);
-    cudaGetDeviceProperties(&prop, devId);
-    fprintf(stderr, "POSTGPU: %dx%d on %s (statistics-equivalent path, NOT byte-identical)\n",
-            ctx.width, ctx.height, prop.name);
-    fflush(stderr);
+    static const bool bannerOnce = [] {
+        cudaDeviceProp prop{};
+        int devId = 0;
+        cudaGetDevice(&devId);
+        cudaGetDeviceProperties(&prop, devId);
+        fprintf(stderr, "POSTGPU: GPU display chain on %s (statistics-equivalent path, NOT byte-identical)\n",
+                prop.name);
+        fflush(stderr);
+        return true;
+    }();
+    (void)bannerOnce;
 
     // RENDER_SPP backdoor (same as the CPU path).
     ctx.sppEff = spp;

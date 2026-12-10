@@ -49,7 +49,12 @@ bool postProcessGPU(Photo& photo, int shadeOptions, int spp, int denoiseQuality)
 // Returns true on success and fills `out` (width*height*3 floats).
 bool oidnRunRT(const std::vector<float>& color, const std::vector<float>& albedo,
                const std::vector<float>& normal, std::vector<float>& out,
-               int width, int height);
+               int width, int height, bool allowGpu = true);
+// Device-pointer entry for the GPU preview path (see image_gpu.cu): stages
+// device-to-device through the cached OIDN buffers, no host round-trip.
+// Returns false when the CUDA OIDN path is disabled or broken.
+bool oidnRunRTDevice(const void* dColor, const void* dAlbedo, const void* dNormal,
+                     void* dOut, int width, int height);
 #endif
 
 // Env caches managed by refreshRenderEnv (image.cpp), shared with the GPU

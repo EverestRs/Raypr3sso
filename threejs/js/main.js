@@ -266,6 +266,10 @@
       width: deliveryRes[0] || 1920, height: deliveryRes[1] || 1061,
       sppBudget: deliverySpp || 2048, maxDepth: 12, neeK: 0, denoise: 1,
       progressive: 0, fidelity: 1, denoiseQuality: 2,
+      // Byte-identity guard: even with the server's GPU preview chain on
+      // (RENDER_POST_GPU / RENDER_OIDN_DEVICE=gpu), the delivery frame
+      // renders through the CPU display path — the exact CLI pipeline.
+      parity: 1,
       adaptiveMin: 0, adaptiveCheck: 8, adaptiveThresh: 0.02
     };
     // Delivery previews keep the plate's native aspect (1920x1061), otherwise
@@ -290,17 +294,22 @@
       // quality as the plate, so lighting/GI match the delivered frame; only
       // resolution and sample count are lower (interactive budget).
       IDLE.maxDepth = DELIVERY.maxDepth;
-      DRAG.maxDepth = DELIVERY.maxDepth;
+      // The drag tier stays cheap: it is a transient frame (local depth
+      // reprojection covers the motion, the idle chain re-refines after).
+      // maxDepth 6 + NEE K1 roughly halves the chunk GPU time; the idle
+      // tier keeps the preset's exact depth/NEE for parity.
+      DRAG.maxDepth = Math.min(6, DELIVERY.maxDepth);
       IDLE.neeK = 0;
-      DRAG.neeK = 0;
+      DRAG.neeK = 1;
       IDLE.fidelity = 1;
       DRAG.fidelity = 1;
       IDLE.denoiseQuality = 2;
       DRAG.denoiseQuality = 2;
-      if (!params.has('idleRes')) {
-        IDLE.width = 960;
-        IDLE.height = plateHeight(960);
-      }
+      if (!params.has('idleRes')) IDLE.width = 960;
+      // The idle canvas keeps the plate's native aspect even when the
+      // width came from ?idleRes= (a 16:9 height would crop the delivered
+      // composition on the 1920x1061 plates).
+      IDLE.height = plateHeight(IDLE.width);
       DRAG.width = 320;
       DRAG.height = plateHeight(320);
       deliverBtn.textContent = '交付帧 ' + deliverySpp + 'spp';
