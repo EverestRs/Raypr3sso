@@ -325,6 +325,10 @@ RenderServer::RenderServer(std::string bindAddress, uint16_t port, std::string t
     } else {
         viewCacheCapBytes_ = 1024ull * 1024ull * 1024ull;
     }
+    if (const char* lv = std::getenv("RENDER_VIEW_RESUME_LEVEL"))
+        viewResumeLevel_ = std::atoi(lv);
+    if (const char* sc = std::getenv("RENDER_VIEW_SEED_SPP"))
+        viewSeedSamples_ = std::min(32, std::max(1, std::atoi(sc)));
     s_self = this;   // singleton in practice; the progress sink publishes through it
     encodeThread_ = std::thread([this] { encodeLoop(); });
 }
@@ -1459,6 +1463,61 @@ int RenderServer::consumePendingResetLocked(const ChunkTask& task,
     ctx->resetAccumulation();
     s.liveKey = task.viewKey;
     s.liveValid = true;
+    // ---- Level 2 (RENDER_VIEW_RESUME_LEVEL=2, default off) ----
+    // Exact-key miss, but a cached view sits within a tiny pose delta of the
+    // incoming one (slow-orbit navigation): seed the freshly-reset target
+    // accumulators by reprojecting that slot's mean positions/normals.
+    // Approximate by design (NOT bit-identical — level 1 stays the exact
+    // path); every rejection heuristic errs toward "stay cold".
+    if (viewResumeLevel_ >= 2 && !hard && task.viewKey.adaptiveMin == 0 &&
+        !task.parity) {
+        std::shared_ptr<ViewSlot> best;
+        float bestScore = 1e9f;
+        auto dist3 = [](const float3& a, const float3& b) {
+            const float d0 = a.x - b.x, d1 = a.y - b.y, d2 = a.z - b.z;
+            return std::sqrt(d0 * d0 + d1 * d1 + d2 * d2);
+        };
+        for (const auto& e : s.viewCache) {
+            if (e->blob.empty() || e->samples < 16) continue;
+            const ViewKey& k = e->key;
+            if (k.width != task.viewKey.width || k.height != task.viewKey.height ||
+                k.maxDepth != task.viewKey.maxDepth || k.neeK != task.viewKey.neeK ||
+                k.baseSeed != task.viewKey.baseSeed ||
+                k.sunHas != task.viewKey.sunHas || k.sunAz != task.viewKey.sunAz ||
+                k.sunEl != task.viewKey.sunEl || k.sunInt != task.viewKey.sunInt)
+                continue;
+            const float pd = dist3(k.cam.position, task.viewKey.cam.position);
+            const float dotd = k.cam.direction.x * task.viewKey.cam.direction.x +
+                               k.cam.direction.y * task.viewKey.cam.direction.y +
+                               k.cam.direction.z * task.viewKey.cam.direction.z;
+            const float ang = std::acos(std::min(1.0f, std::max(-1.0f, dotd)));
+            const float fovd = std::abs(k.cam.fov - task.viewKey.cam.fov);
+            // Conservative gates: <=25cm, <=4deg, <=0.5deg fov. (§13.27
+            // coverage probe: ~90% overlap at these deltas; beyond them the
+            // disocclusion share grows and seams become visible.)
+            if (pd > 0.25f || ang > 0.07f || fovd > 0.5f) continue;
+            const float score = pd + ang * 5.0f;
+            if (score < bestScore) { bestScore = score; best = e; }
+        }
+        if (best) {
+            const int px = task.viewKey.width * task.viewKey.height;
+            const int seeded = ctx->seedFromHostSnapshot(
+                best->blob.data(), best->key.width, best->key.height, best->key.cam,
+                task.viewKey.width, task.viewKey.height, task.viewKey.cam,
+                viewSeedSamples_);
+            const float3& vd1 = best->key.cam.direction;
+            const float3& vd2 = task.viewKey.cam.direction;
+            const float vdot = vd1.x * vd2.x + vd1.y * vd2.y + vd1.z * vd2.z;
+            fprintf(stderr,
+                    "viewcache: level2 seeded %d/%d px from %dx%d@%d "
+                    "(dp=%.3fm, da=%.2fdeg, seedSpp=%d)\n",
+                    seeded, px, best->key.width, best->key.height, best->samples,
+                    dist3(best->key.cam.position, task.viewKey.cam.position),
+                    57.29578f * std::acos(std::min(1.0f, std::max(-1.0f, vdot))),
+                    viewSeedSamples_);
+            fflush(stderr);
+        }
+    }
     return -1;
 }
 

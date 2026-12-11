@@ -728,6 +728,100 @@ bool WavefrontRenderContext::restoreAccumulation(const void* src, int pixelCount
     return true;
 }
 
+// ---- Level 2: adjacent-view reprojection seed (README §13.27) ----
+// Host pass over a level-1 snapshot -> target accumulator blob, then one
+// H2D. Mirrors Camera::generateRay's basis (w=norm(dir), u=norm(w x up),
+// v=u x w) so world positions land on the same pixels the tracer would hit
+// head-on. Acceptance is deliberately strict; anything doubtful stays cold.
+int WavefrontRenderContext::seedFromHostSnapshot(
+        const unsigned char* srcBlob, int srcW, int srcH, const Camera& srcCam,
+        int dstW, int dstH, const Camera& dstCam, int seedMaxSamples) {
+    if (!srcBlob || srcW <= 1 || srcH <= 1 || dstW <= 1 || dstH <= 1 ||
+        seedMaxSamples <= 0)
+        return 0;
+    const size_t ab = sizeof(WFPixelAccum) * size_t(srcW) * srcH;
+    if (accumulationSnapshotBytes(srcW * srcH) < ab) return 0;
+    const WFPixelAccum* S = reinterpret_cast<const WFPixelAccum*>(srcBlob);
+    WavefrontBuffers& b = state_->buffers;
+    const int dstPx = dstW * dstH;
+    b.ensure(dstPx);   // capacity for the target; starts from reset (n=0)
+
+    // Target camera basis (same normalisation as Camera::generateRay:
+    // w=norm(dir), u=norm(w x up), v=u x w).
+    float3 tw, tu, tv;
+    tw = normalize(dstCam.direction);
+    tu = normalize(cross(tw, dstCam.up));
+    tv = cross(tu, tw);
+    const float tAspect = float(dstW) / float(dstH);
+    const float tFov = dstCam.fov * 0.5f * float(M_PI) / 180.0f;
+    const float tTan = tanf(tFov);
+    const float3 tp = dstCam.position;
+
+    // Splat: forward-most source world point wins each target pixel.
+    std::vector<int> best(dstPx, -1);
+    std::vector<float> bestZ(dstPx, 1e30f);
+    const float3 sp = srcCam.position;
+    const int srcPx = srcW * srcH;
+    for (int i = 0; i < srcPx; ++i) {
+        const WFPixelAccum& a = S[i];
+        if (a.n < 16) continue;                 // too few real samples to trust
+        const float inv = 1.0f / float(a.n);
+        const float3 P = make_float3(a.acc_pos.x * inv, a.acc_pos.y * inv,
+                                     a.acc_pos.z * inv);
+        const float dist = length(P - sp);
+        if (!(dist > 0.02f && dist < 80.0f)) continue;   // origin / sky / far
+        const float3 rel = P - tp;
+        const float zc = dot(rel, tw);
+        if (zc <= 0.05f) continue;                        // behind target
+        const float xc = dot(rel, tu);
+        const float yc = dot(rel, tv);
+        const float ndcX = xc / zc, ndcY = yc / zc;
+        const float px = (ndcX / (tAspect * tTan) + 1.0f) * 0.5f * dstW;
+        const float py = (1.0f - ndcY / tTan) * 0.5f * dstH;
+        const int tx = int(px), ty = int(py);
+        if (tx < 0 || tx >= dstW || ty < 0 || ty >= dstH) continue;
+        // grazing / silhouette reject: source normal must face both cameras.
+        const float3 nrm = normalize(make_float3(a.acc_nrm.x * inv,
+                                                 a.acc_nrm.y * inv, a.acc_nrm.z * inv));
+        if (dot(nrm, normalize(P - sp)) > -0.12f) continue;
+        if (dot(nrm, normalize(rel)) > -0.12f) continue;
+        const int t = ty * dstW + tx;
+        if (zc < bestZ[t]) { bestZ[t] = zc; best[t] = i; }
+    }
+
+    // Build the seeded target accumulator array (zero elsewhere so a later
+    // per-chunk read sees n=0 for untouched pixels — they render cold).
+    std::vector<WFPixelAccum> scratch{size_t(dstPx)};
+    int accepted = 0;
+    for (int t = 0; t < dstPx; ++t) {
+        const int i = best[t];
+        if (i < 0) continue;
+        const WFPixelAccum& a = S[i];
+        const int w = a.n < seedMaxSamples ? a.n : seedMaxSamples;
+        const float k = float(w) / float(a.n);           // rescale sums to mean
+        WFPixelAccum& o = scratch[t];
+        o.acc_Dd  = a.acc_Dd  * k; o.acc_Ds = a.acc_Ds * k;
+        o.acc_Id  = a.acc_Id  * k; o.acc_Is = a.acc_Is * k;
+        o.acc_em  = a.acc_em  * k;
+        o.acc_Dd2 = a.acc_Dd2 * (k * k); o.acc_Ds2 = a.acc_Ds2 * (k * k);
+        o.acc_Id2 = a.acc_Id2 * (k * k); o.acc_Is2 = a.acc_Is2 * (k * k);
+        o.acc_base = a.acc_base * k; o.acc_nrm  = a.acc_nrm  * k;
+        o.acc_pos  = a.acc_pos  * k; o.acc_geomNrm = a.acc_geomNrm * k;
+        o.acc_mat  = make_float4(a.acc_mat.x * k, a.acc_mat.y * k,
+                                 a.acc_mat.z * k, a.acc_mat.w * k);
+        o.acc_sun  = a.acc_sun  * k;
+        o.matID = a.matID;
+        o.n = w;
+        o.converged = 0;
+        ++accepted;
+    }
+    if (accepted == 0) return 0;
+    if (cudaMemcpy(b.accum, scratch.data(), sizeof(WFPixelAccum) * size_t(dstPx),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        return 0;
+    return accepted;
+}
+
 void renderGPUWavefront(GPURenderArgs args, GPUModelData model,
                         cudaTextureObject_t skyTex,
                         PerPixelData* output, int pixelCount,

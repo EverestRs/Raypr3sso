@@ -573,6 +573,12 @@ private:
     // RENDER_VIEW_CACHE_MB (default 1024, 0 = feature off). Process-wide;
     // enforced per session (LRU eviction of oldest untouched slots).
     size_t viewCacheCapBytes_ = 0;
+    // Resume level: 1 = exact-key bit-identical resume (default),
+    // 2 = additionally seed adjacent views (approximate, §13.27).
+    int viewResumeLevel_ = 1;
+    // Max source samples a seeded target pixel may inherit (mean preserved;
+    // the ongoing chain dilutes the prior).
+    int viewSeedSamples_ = 6;
     RateLimiter rateLimiter_;
     std::unordered_map<std::string, SceneEntry> scenes_;
     std::unordered_map<std::string, SessionInfo> sessions_;

@@ -235,6 +235,23 @@ public:
     bool snapshotAccumulation(void* dst, int pixelCount) const;
     bool restoreAccumulation(const void* src, int pixelCount, int sampleCount);
 
+    // ---- Level 2 (RENDER_VIEW_RESUME_LEVEL=2): adjacent-view seeding ----
+    // Approximate accelerator for a view the EXACT key missed but that lies
+    // within a small pose delta of a cached slot: reproject the source's mean
+    // world positions (acc_pos/n) into the target, splat each source pixel's
+    // radiance estimate onto the nearest target pixel (forward-most wins),
+    // and pre-fill the target accumulators with a BOUNDED weight (n set to
+    // at most seedMaxSamples, sums rescaled to preserve the mean). The
+    // ongoing chain then keeps adding real samples, so the seed decays. This
+    // is NOT bit-identical (unlike level 1's exact-key resume) — it is a
+    // continuity prior for slow orbiting, gated off by default. Runs on the
+    // GPU worker (H2D). Returns accepted target pixels; 0 = rejected/no-op
+    // (caller then leaves the chain cold). srcBlob is a level-1 snapshot of
+    // the source view; srcCam/dstCam are the two poses (both normalized).
+    int seedFromHostSnapshot(const unsigned char* srcBlob, int srcW, int srcH,
+                             const Camera& srcCam, int dstW, int dstH,
+                             const Camera& dstCam, int seedMaxSamples);
+
 private:
     struct State;
     State* state_;
