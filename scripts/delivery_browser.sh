@@ -97,7 +97,14 @@ for plate in "${REQUESTED[@]}"; do
     fi
   else
     echo "启动 $plate: $model -> 127.0.0.1:$port（日志 $log）"
+    # Preview chain on the GPU (display post + OIDN device buffers): drag
+    # frames ~0.8s instead of ~1.5s. Delivery byte-identity is untouched —
+    # the delivery submit carries parity:1, which forces the CPU display
+    # chain + CPU OIDN regardless of these env flags.
+    # Long TTL: the browser is the only keepalive; a 900s idle GC would
+    # silently rebuild the session mid-review (gen reset, re-load stutter).
     RENDER_SHOWCASE_MODEL="$model" RENDER_TOKEN="$TOKEN" RENDER_OIDN=1 \
+      RENDER_POST_GPU=1 RENDER_OIDN_DEVICE=gpu RENDER_SESSION_TTL=7200 \
       ./build/render_server 127.0.0.1 "$port" > "$log" 2>&1 &
     PIDS+=("$!")
   fi
@@ -119,7 +126,7 @@ if [ -z "$FIRST_URL" ]; then echo "错误: 没有可用的 plate"; exit 2; fi
 if ss -tln 2>/dev/null | grep -q ":$WEB "; then
   echo "端口 $WEB 已有静态页，复用"
 else
-  python3 -m http.server "$WEB" >/dev/null 2>&1 &
+  python3 scripts/nocache_http.py "$WEB" >/dev/null 2>&1 &
   WEBPID=$!
 fi
 

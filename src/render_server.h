@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -103,6 +104,86 @@ private:
             buckets_;
     };
 
+    // ---- 视角续算缓存（README §13.27，第一级）----
+    // The full continuation state of a pose: everything that ever folds
+    // into the wavefront accumulators. Re-submitting a matching key lets
+    // runRenderChunk RESTORE the accumulation on the GPU worker instead of
+    // resetting — the chain resumes at the cached sample count,
+    // bit-identical to one that never left (seeds are pure functions of
+    // (pixel, absolute sample index); see snapshotAccumulation()).
+    // The key is EXACT float equality on purpose: goHome re-applies the
+    // verbatim preset payload, so the revisit reproduces bit-for-bit; a
+    // fuzzy key would silently serve half-shifted radiance.
+    // Deliberately NOT in the key: exposure / tint / saturation / bloom /
+    // denoise knobs — display-chain only, never folded into the
+    // accumulators (the existing A2 reencode path covers those tweaks).
+    // Chunk plan (progressive) and chain budget (spp) are included only
+    // because ADAPTIVE drop-out timing reads them; with adaptive off they
+    // provably cannot change the image, and the comparison below is
+    // relaxed in that case.
+    struct ViewKey {
+        Camera cam;
+        int width = 0, height = 0;
+        int maxDepth = 0, neeK = 0;
+        uint32_t baseSeed = 0;
+        int adaptiveMin = 0, adaptiveCheck = 8;
+        float adaptiveThresh = 0.02f;
+        bool progressive = false;
+        int spp = 0;
+        bool sunHas = false;
+        float sunAz = 0.0f, sunEl = 0.0f, sunInt = 0.0f;
+        static bool feq(const float3& a, const float3& b) {
+            return a.x == b.x && a.y == b.y && a.z == b.z;
+        }
+        // The accumulation is keyed on a QUANTISED camera so the browser's
+        // lookAt/YXZ euler re-derivation of the same pose (a few 1e-5 drift,
+        // plus the 9-digit JSON round-trip) lands in the same bucket. Grids
+        // are far below one sub-pixel of jitter:
+        //   position 1 mm, direction/up component 1e-4 (~0.006 deg),
+        //   fov/focus/coc 1e-3. A pose that straddles a bucket edge simply
+        //   misses (cold restart) — quantisation can never merge two views
+        //   far enough apart that reprojecting the accumulation shifts
+        //   visible geometry.
+        static float quant(float v, float step) {
+            return std::round(v / step) * step;
+        }
+        void canonicalize() {
+            cam.position = {quant(cam.position.x, 1e-3f),
+                            quant(cam.position.y, 1e-3f), quant(cam.position.z, 1e-3f)};
+            cam.direction = {quant(cam.direction.x, 1e-4f), quant(cam.direction.y, 1e-4f),
+                             quant(cam.direction.z, 1e-4f)};
+            cam.up = {quant(cam.up.x, 1e-4f), quant(cam.up.y, 1e-4f), quant(cam.up.z, 1e-4f)};
+            cam.fov = quant(cam.fov, 1e-3f);
+            cam.focus = quant(cam.focus, 1e-3f);
+            cam.coc = quant(cam.coc, 1e-3f);
+            sunAz = quant(sunAz, 1e-3f);
+            sunEl = quant(sunEl, 1e-3f);
+            sunInt = quant(sunInt, 1e-2f);
+        }
+        bool operator==(const ViewKey& o) const {
+            if (!feq(cam.position, o.cam.position) ||
+                !feq(cam.direction, o.cam.direction) ||
+                !feq(cam.up, o.cam.up) || cam.fov != o.cam.fov ||
+                cam.focus != o.cam.focus || cam.coc != o.cam.coc ||
+                width != o.width || height != o.height ||
+                maxDepth != o.maxDepth || neeK != o.neeK ||
+                baseSeed != o.baseSeed || sunHas != o.sunHas ||
+                sunAz != o.sunAz || sunEl != o.sunEl || sunInt != o.sunInt)
+                return false;
+            if (adaptiveMin > 0 || o.adaptiveMin > 0)
+                return adaptiveMin == o.adaptiveMin &&
+                       adaptiveCheck == o.adaptiveCheck &&
+                       adaptiveThresh == o.adaptiveThresh &&
+                       progressive == o.progressive && spp == o.spp;
+            return adaptiveMin == o.adaptiveMin;   // both off: plan is free
+        }
+    };
+    struct ViewSlot {
+        ViewKey key;
+        std::vector<unsigned char> blob;   // accumulationSnapshotBytes()
+        int samples = 0;                   // nextSample at snapshot time
+    };
+
     struct SessionInfo {
         std::string id;
         std::string modelId;
@@ -175,6 +256,22 @@ private:
         // in-flight chunk's final nextSample store (reset lost → the next
         // chain resumes at a stale sample index).
         bool pendingReset = false;
+        // The pending reset came from an EXPLICIT client request
+        // (resetAccumulation:1, e.g. the CLI-parity repro tools): view
+        // resume cache must NOT resurrect a snapshot for it — the caller
+        // asked for a cold chain.
+        bool pendingResetHard = false;
+        // View resume cache (§13.27). ALL fields below are touched on the
+        // GPU worker only (chunk execution + GC both run there) — no
+        // cross-thread flag dance like pendingReset needs. `liveKey` names
+        // the accumulation currently sitting in the device buffers (its
+        // sample count is read from the context itself); a view-switch
+        // snapshots it into viewCache (front = MRU LRU, byte cap
+        // RENDER_VIEW_CACHE_MB) before the reset runs.
+        ViewKey liveKey;
+        bool liveValid = false;
+        std::vector<std::shared_ptr<ViewSlot>> viewCache;
+        size_t viewCacheBytes = 0;
         // Latest progressive preview (design 5.2 staging buffer, 阶段三
         // export point): JPEG bytes re-encoded by the GPU worker at every
         // chunk boundary (P1; the final chain frame ALSO encodes a lossless
@@ -216,6 +313,13 @@ private:
         // render's preview/final bytes. REST "completed" is gated on it so
         // a poller never sees completed before GET /image can serve bytes.
         bool encoded = false;
+        // Final-image landed gate (§13.27 follow-up): `encoded` flips true on
+        // EVERY chunk's encode, but a progressive chain only writes finalBytes
+        // on the LAST chunk. Gating REST "completed" on `encoded` alone let a
+        // poller see completed one encode early and 404 on GET /image?final=1.
+        // Set when finalBytes actually lands (or when a chain terminates with
+        // no final encode coming — the startSample>=spp short-circuit).
+        bool finalReady = false;
         RenderScheduler::Job job;
         std::vector<unsigned char> previewBytes;  // latest preview of this render (JPEG)
         std::vector<unsigned char> finalBytes;  // lossless PNG captured at chain end
@@ -276,6 +380,10 @@ private:
         // Position-aware rig profile (resolved at submit from the camera
         // position; neutral defaults = "follow the startup env / CLI path").
         bool hasProfile = false;  // true = config overrides the env path
+        // View resume cache key (§13.27), filled in buildChunkTaskLocked
+        // from the resolved camera + integrator + sun. Chains of one view
+        // share it across chunks (advanceChunkChain copies the task).
+        ViewKey viewKey;
     };
 
     // Self-contained preview-encode work item (encode pipeline): filled by
@@ -398,8 +506,17 @@ private:
                                    SceneEntry& entry, const RenderParams& p,
                                    int effectiveNeeK, uint64_t generation,
                                    bool reencode);
-    void consumePendingResetLocked(const std::string& sessionId,
-                                   WavefrontRenderContext* ctx);
+    // View resume cache (§13.27): consume a pending reset on the GPU
+    // worker — snapshotting the `live` accumulation into the session's
+    // viewCache before the wipe, and RESTORING instead of resetting when
+    // the task's key hits a cached slot. Returns the restored sample count
+    // (>=0), or -1 when the chain starts from zero (plain reset/continuation).
+    // All CUDA + cache work runs under mutex_, same threading rule as the
+    // plain resetAccumulation it replaced.
+    int consumePendingResetLocked(const ChunkTask& task,
+                                  WavefrontRenderContext* ctx);
+    void storeViewLocked(SessionInfo& session, const ViewKey& key, int samples,
+                         WavefrontRenderContext* ctx);
     static GPURenderArgs makeRenderArgs(const ChunkTask& task, int startSample);
     bool chunkTimedOutLocked(const std::string& renderId);
     static EncodeJob makeEncodeJob(const ChunkTask& task, int accumulated,
@@ -452,6 +569,10 @@ private:
     uint64_t nextSessionId_ = 1;
     uint64_t nextRenderId_ = 1;
     double sessionTtlSeconds_ = 900.0;
+    // Host-RAM byte budget for the view resume cache (§13.27), read from
+    // RENDER_VIEW_CACHE_MB (default 1024, 0 = feature off). Process-wide;
+    // enforced per session (LRU eviction of oldest untouched slots).
+    size_t viewCacheCapBytes_ = 0;
     RateLimiter rateLimiter_;
     std::unordered_map<std::string, SceneEntry> scenes_;
     std::unordered_map<std::string, SessionInfo> sessions_;

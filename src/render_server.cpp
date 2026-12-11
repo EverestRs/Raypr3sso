@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <cstdio>
@@ -234,6 +235,11 @@ std::string previewExtras(const Camera& camera, const std::string& renderId,
                           uint64_t sequence, int depthWidth, int depthHeight,
                           float depthScale) {
     std::ostringstream e;
+    // 9 significant digits = exact float32 round-trip: the browser re-sends
+    // these numbers verbatim (home button, session resume), and the view
+    // resume cache keys on them bit-for-bit (§13.27). Default ostream
+    // precision (6) broke that round-trip.
+    e << std::setprecision(9);
     e << "\"camera\":{\"position\":[" << camera.position.x << ','
       << camera.position.y << ',' << camera.position.z
       << "],\"direction\":[" << camera.direction.x << ','
@@ -312,6 +318,13 @@ RenderServer::RenderServer(std::string bindAddress, uint16_t port, std::string t
     : bindAddress_(std::move(bindAddress)), port_(port), token_(std::move(token)) {
     if (const char* ttl = std::getenv("RENDER_SESSION_TTL"))
         sessionTtlSeconds_ = std::max(5.0, std::strtod(ttl, nullptr));
+    // View resume cache (§13.27): host-RAM byte budget, default 1 GB.
+    if (const char* vc = std::getenv("RENDER_VIEW_CACHE_MB")) {
+        const double mb = std::strtod(vc, nullptr);
+        viewCacheCapBytes_ = mb > 0.0 ? size_t(mb * 1024.0 * 1024.0) : 0;
+    } else {
+        viewCacheCapBytes_ = 1024ull * 1024ull * 1024ull;
+    }
     s_self = this;   // singleton in practice; the progress sink publishes through it
     encodeThread_ = std::thread([this] { encodeLoop(); });
 }
@@ -749,6 +762,8 @@ std::string RenderServer::sessionStatus(const std::string& id, int& status) {
         state = stateName(session.activeJob->state());
     }
     std::ostringstream body;
+    // Float32-exact camera round-trip for the view resume cache key (§13.27).
+    body << std::setprecision(9);
     body << "{\"sessionId\":\"" << jsonEscape(session.id)
          << "\",\"model\":\"" << jsonEscape(session.modelId)
          << "\",\"generation\":" << session.generation
@@ -1096,6 +1111,7 @@ bool RenderServer::armAccumulationResetLocked(SessionInfo& session, const Render
         p.width != session.accumWidth || p.height != session.accumHeight ||
         effectiveNeeK != session.accumNeeK || sunChanged || sunDiffers) {
         session.pendingReset = true;
+        session.pendingResetHard = p.resetAccumulation;
         session.accumGeneration = generation;
         session.accumWidth = p.width;
         session.accumHeight = p.height;
@@ -1209,13 +1225,42 @@ RenderServer::ChunkTask RenderServer::buildChunkTaskLocked(const std::string& id
             task.config.exposure = base + (indoor - base) * blend;
         }
     }
+    // View resume cache key (§13.27): the FULL radiance tuple as the
+    // worker will see it — resolved camera/integrator/sun (profile-blended).
+    // Display-only fields (exposure/tint/sat/bloom/denoise/quality) are
+    // deliberately absent: they never fold into the accumulators.
+    ViewKey& vk = task.viewKey;
+    vk.cam = task.camera;
+    vk.width = task.width;
+    vk.height = task.height;
+    vk.maxDepth = task.maxDepth;
+    vk.neeK = task.neeK;
+    vk.baseSeed = task.baseSeed;
+    vk.adaptiveMin = task.adaptiveMin;
+    vk.adaptiveCheck = task.adaptiveCheck;
+    vk.adaptiveThresh = task.adaptiveThresh;
+    vk.progressive = task.progressive;
+    vk.spp = task.spp;
+    vk.sunHas = task.config.sunHas;
+    vk.sunAz = task.config.sunAz;
+    vk.sunEl = task.config.sunEl;
+    vk.sunInt = task.config.sunInt;
+    // Bucket the floats (§13.27): survive the JSON round-trip and the
+    // browser's euler re-derivation of the same pose. Rendering itself uses
+    // the raw task.camera; only the cache identity is quantised.
+    vk.canonicalize();
     return task;
 }
 
 
 void RenderServer::runRenderChunk(const ChunkTask& task, const RenderScheduler::Job& job) {
     WavefrontRenderContext* ctx = task.ctx;
-    consumePendingResetLocked(task.sessionId, ctx);
+    // View resume cache (§13.27): a restore that landed at/above the
+    // requested budget has nothing left to trace — fall through as a 0-sample
+    // chunk anyway (A2 semantics) so the revisit actually serves the restored
+    // frame instead of completing with no encode.
+    const int resumed = consumePendingResetLocked(task, ctx);
+    const bool resumeEncode = resumed >= task.spp;
     const int startSample = ctx->nextSample();
     fprintf(stderr, "chunk %s gen%u: cam=(%.2f,%.2f,%.2f) dir=(%.3f,%.3f,%.3f) "
                     "%dx%d spp=%d neeK=%d exp=%.2f\n",
@@ -1224,13 +1269,13 @@ void RenderServer::runRenderChunk(const ChunkTask& task, const RenderScheduler::
             task.camera.direction.x, task.camera.direction.y, task.camera.direction.z,
             task.width, task.height, task.spp, task.neeK, task.config.exposure);
     try {
-        if (startSample >= task.spp && !task.reencode) {
+        if (startSample >= task.spp && !task.reencode && !resumeEncode) {
             // No encode follows this path — mark the record landed so REST
             // doesn't gate on the encode that never comes (A4).
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto rit = renders_.find(task.renderId);
-                if (rit != renders_.end()) rit->second.encoded = true;
+                if (rit != renders_.end()) { rit->second.encoded = true; rit->second.finalReady = true; }
             }
             publishEvent(task.sessionId,
                          eventJson("render-completed", task.renderId, task.sessionId,
@@ -1299,7 +1344,7 @@ void RenderServer::runRenderChunk(const ChunkTask& task, const RenderScheduler::
         // stored (emitCompleted), so GET /image never races the event.
         // task.reencode (A2) enqueues with accumulated == startSample —
         // that 0-sample chunk is exactly one encode of the old accumulation.
-        const bool productive = accumulated > startSample || task.reencode;
+        const bool productive = accumulated > startSample || task.reencode || resumeEncode;
         if (productive)
             enqueueEncode(makeEncodeJob(task, accumulated, effectiveSpp,
                                         std::move(output)));
@@ -1321,14 +1366,145 @@ void RenderServer::runRenderChunk(const ChunkTask& task, const RenderScheduler::
 // chunk whose final store would otherwise overwrite the counter
 // (measured: a mid-loop cancel left nextSample=6, and the next chain
 // resumed at start=6 with zeroed accumulators -> wrong radiance).
-void RenderServer::consumePendingResetLocked(const std::string& sessionId,
+//
+// View resume cache (§13.27): the wipe is also where the OUTGOING view's
+// continuation state would die — instead we snapshot it into the
+// session's viewCache first (lazy: one D2H per view SWITCH, never per
+// chunk), then RESTORE instead of resetting when the incoming task's key
+// hits a slot. Restored chains resume at the cached sample count,
+// bit-identical to a chain that never left. Returns the restored sample
+// count (>=0), or -1 for a from-zero start.
+int RenderServer::consumePendingResetLocked(const ChunkTask& task,
                                             WavefrontRenderContext* ctx) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto sit = sessions_.find(sessionId);
-    if (sit != sessions_.end() && sit->second.pendingReset) {
-        sit->second.pendingReset = false;
-        ctx->resetAccumulation();
+    auto sit = sessions_.find(task.sessionId);
+    if (sit == sessions_.end()) return -1;   // GC'd session: legacy no-op
+    SessionInfo& s = sit->second;
+    if (!s.pendingReset) {
+        // Same chain continuing (advanceChunkChain re-submits): make sure
+        // the live key is claimed; sample counts read from the device.
+        if (!s.liveValid) { s.liveKey = task.viewKey; s.liveValid = true; }
+        return -1;
     }
+    s.pendingReset = false;
+    const bool hard = s.pendingResetHard;
+    s.pendingResetHard = false;
+    const int pixels = task.viewKey.width * task.viewKey.height;
+    // Snapshot the outgoing view before the wipe, so A->B->A can resume A.
+    // nextSample on the worker IS the live sample count here (the wipe has
+    // not run yet); no per-chunk bookkeeping needed.
+    const int liveNow = ctx->nextSample();
+    if (s.liveValid && liveNow >= 16)
+        storeViewLocked(s, s.liveKey, liveNow, ctx);
+    // An explicit same-view reset must not resurrect the snapshot that was
+    // just refreshed from the very state it asks to discard.
+    if (hard) {
+        for (auto it = s.viewCache.begin(); it != s.viewCache.end(); ) {
+            if ((*it)->key == task.viewKey) {
+                s.viewCacheBytes -= (*it)->blob.capacity();
+                it = s.viewCache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // Key hit -> restore (H2D) and resume; the host blob is dropped right
+    // after (the device now owns that state; the next switch re-snapshots).
+    if (std::getenv("RENDER_VC_DEBUG")) {
+        for (const auto& e : s.viewCache) {
+            const ViewKey& k = e->key;
+            fprintf(stderr,
+                "viewcache: slot %dx%d md=%d neeK=%d seed=%u ad=%d/%d/%.4g prog=%d spp=%d "
+                "sun=%d(%.6g,%.6g,%.6g) cam=(%.9g,%.9g,%.9g)(%.9g,%.9g,%.9g)(%.9g,%.9g,%.9g)"
+                " fov=%.9g f=%.9g c=%.9g blob=%zu\n",
+                k.width, k.height, k.maxDepth, k.neeK, k.baseSeed, k.adaptiveMin,
+                k.adaptiveCheck, k.adaptiveThresh, k.progressive ? 1 : 0, k.spp,
+                k.sunHas ? 1 : 0, k.sunAz, k.sunEl, k.sunInt,
+                k.cam.position.x, k.cam.position.y, k.cam.position.z,
+                k.cam.direction.x, k.cam.direction.y, k.cam.direction.z,
+                k.cam.up.x, k.cam.up.y, k.cam.up.z, k.cam.fov, k.cam.focus, k.cam.coc,
+                e->blob.size());
+        }
+        const ViewKey& k = task.viewKey;
+        fprintf(stderr,
+            "viewcache: task %dx%d md=%d neeK=%d seed=%u ad=%d/%d/%.4g prog=%d spp=%d "
+            "sun=%d(%.6g,%.6g,%.6g) cam=(%.9g,%.9g,%.9g)(%.9g,%.9g,%.9g)(%.9g,%.9g,%.9g)"
+            " fov=%.9g f=%.9g c=%.9g\n",
+            k.width, k.height, k.maxDepth, k.neeK, k.baseSeed, k.adaptiveMin,
+            k.adaptiveCheck, k.adaptiveThresh, k.progressive ? 1 : 0, k.spp,
+            k.sunHas ? 1 : 0, k.sunAz, k.sunEl, k.sunInt,
+            k.cam.position.x, k.cam.position.y, k.cam.position.z,
+            k.cam.direction.x, k.cam.direction.y, k.cam.direction.z,
+            k.cam.up.x, k.cam.up.y, k.cam.up.z, k.cam.fov, k.cam.focus, k.cam.coc);
+    }
+    for (auto it = s.viewCache.begin(); it != s.viewCache.end(); ++it) {
+        const std::shared_ptr<ViewSlot>& slot = *it;
+        if (!(slot->key == task.viewKey) || slot->blob.empty()) continue;
+        if (ctx->restoreAccumulation(slot->blob.data(), pixels, slot->samples)) {
+            const int n = slot->samples;
+            s.viewCacheBytes -= slot->blob.capacity();
+            s.viewCache.erase(it);
+            s.liveKey = task.viewKey;
+            s.liveValid = true;
+            fprintf(stderr, "viewcache: resumed %dx%d at spp=%d (cached now %zu MB)\n",
+                    task.viewKey.width, task.viewKey.height, n,
+                    s.viewCacheBytes >> 20);
+            fflush(stderr);
+            return n;
+        }
+        slot->blob.clear();
+        slot->blob.shrink_to_fit();
+        break;
+    }
+    ctx->resetAccumulation();
+    s.liveKey = task.viewKey;
+    s.liveValid = true;
+    return -1;
+}
+
+// D2H the device accumulators for `key`@`samples` into the session view
+// cache (caller holds mutex_; GPU worker thread). Replaces any existing
+// slot for the key, then LRU-trims to viewCacheCapBytes_. Oversized views
+// (a full delivery canvas) are skipped — they would evict everything
+// useful for ~nothing gained (delivery is one-shot by design).
+void RenderServer::storeViewLocked(SessionInfo& s, const ViewKey& key, int samples,
+                                   WavefrontRenderContext* ctx) {
+    if (viewCacheCapBytes_ == 0 || key.width <= 0 || key.height <= 0) return;
+    const int pixels = key.width * key.height;
+    const size_t bytes = WavefrontRenderContext::accumulationSnapshotBytes(pixels);
+    // Quarter-cap ceiling: the 1920x1061 delivery canvas (~490 MB blob) must
+    // never crowd out interactive slots (960x531 ~116 MB, 1280x708 ~217 MB).
+    if (bytes > viewCacheCapBytes_ / 4) return;
+    // Replace an existing slot for this key (progress refresh), else create.
+    std::shared_ptr<ViewSlot> slot;
+    for (auto it = s.viewCache.begin(); it != s.viewCache.end(); ) {
+        if ((*it)->key == key) {
+            slot = *it;
+            s.viewCacheBytes -= (*it)->blob.capacity();
+            it = s.viewCache.erase(it);
+            break;
+        }
+        ++it;
+    }
+    if (!slot) slot = std::make_shared<ViewSlot>();
+    slot->key = key;
+    slot->samples = samples;
+    slot->blob.resize(bytes);
+    if (!ctx->snapshotAccumulation(slot->blob.data(), pixels)) {
+        slot->blob.clear();
+        return;
+    }
+    s.viewCache.insert(s.viewCache.begin(), slot);   // front = MRU
+    s.viewCacheBytes += slot->blob.capacity();
+    // LRU trim from the back (the just-stored slot is at the front).
+    while (s.viewCache.size() > 1 && s.viewCacheBytes > viewCacheCapBytes_) {
+        s.viewCacheBytes -= s.viewCache.back()->blob.capacity();
+        s.viewCache.pop_back();
+    }
+    fprintf(stderr, "viewcache: stored %dx%d spp=%d (%zu MB, %zu slots)\n",
+            key.width, key.height, samples, s.viewCacheBytes >> 20,
+            s.viewCache.size());
+    fflush(stderr);
 }
 
 GPURenderArgs RenderServer::makeRenderArgs(const ChunkTask& task, int startSample) {
@@ -1663,7 +1839,7 @@ void RenderServer::encodePreview(const EncodeJob& job) {
             rit->second.depthWidth = depthWidth;
             rit->second.depthHeight = depthHeight;
             rit->second.depthScale = depthScale;
-            if (finalChunk) rit->second.finalBytes = std::move(finalBytes);
+            if (finalChunk) { rit->second.finalBytes = std::move(finalBytes); rit->second.finalReady = true; }
             rit->second.encoded = true;
         }
     }
@@ -1970,11 +2146,12 @@ std::string RenderServer::renderStatus(const std::string& renderId, int& status)
     }
     const RenderRecord& record = it->second;
     // A4 encode pipeline: the scheduler job finishes before the encode
-    // thread lands the bytes — hold "completed" back until encoded so REST
-    // pollers never race GET /image (WS render-completed already waits).
+    // thread lands the bytes — hold "completed" back until the FINAL image
+    // is stored so REST pollers never race GET /image?final=1 with the last
+    // chunk's encode still in flight (WS render-completed already waits).
     std::string state = record.timedOut ? "failed"
                                       : stateName(record.job->state());
-    if (state == "completed" && !record.encoded) state = "running";
+    if (state == "completed" && !record.finalReady) state = "running";
     std::ostringstream body;
     body << "{\"renderId\":\"" << jsonEscape(renderId)
          << "\",\"sessionId\":\"" << jsonEscape(record.sessionId)

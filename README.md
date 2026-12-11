@@ -1651,6 +1651,82 @@ preset spp/maxDepth/NEE/adaptive 与原生比例机位，见 §13.26）。
   实测 parity 输出与纯 CPU 服务**逐字节一致**（sha256 相同），非 parity 预览帧
   与之不同（统计等价）。`?idleRes=` 自定义档位现在跟随 plate 原生宽高比。
 
+### 13.27 视角续算缓存（机位记忆）+ 预览交互修复（2026-12-11）
+
+**背景**：§13.26 的浏览器复测暴露两类问题——其一，交付服务默认没开 GPU 预览链
+（拖动档 1.54s/帧），且 warp 重投影回退门限过紧（0.35rad/1.2m/2.5s），快甩时画面
+"先冻结再跳变"；其二，离开精修过的机位再回来（按 R 回初始机位最典型）必须从 0 样本
+重新精修约 40s——但累积缓冲是按像素组织的，**机位完全相同**时这份状态其实仍然有效。
+
+**交互修复**：
+- `delivery_browser.sh` 启动环境加 `RENDER_POST_GPU=1 RENDER_OIDN_DEVICE=gpu`
+  （交付帧走 `parity:1` CPU 链不受影响）：拖动档 **1.54→0.47s/帧**（14 帧连测全过）。
+- warp 回退门限放宽到 0.6rad/1.8m/4s，快甩不再频繁冻帧。
+- UI：`.re-panel` 从 `right:12px` 移到 `right:56px`——旧位置会盖住按钮栏里面板自己的
+  开关按钮（"实时统计"打开后无法关闭）；设置/统计面板改为双向互斥；统计面板新增
+  `warp 跟手`（显/冻结/拒源）与`提交节奏`（拖/提/让路）两行诊断，2Hz 刷新——这些是
+  纯浏览器侧计数，服务端日志看不到，面板化后可直接复测。
+- `scripts/nocache_http.py`：python http.server 无 `Cache-Control`，浏览器启发式缓存
+  在迭代期持续供给旧 main.js（表现为"修复无效"）；换带 `no-store` 的静态服务器。
+- `RENDER_SESSION_TTL=7200`（交付浏览会话不应 15 分钟被 GC 重建）。
+- **相机序列化精度**：session/preview 事件 JSON 默认 ostream 6 位有效数字，
+  `-23.0117931` 输出 `-23.0118` 再回传解析成 `-23.0118008`（float 尾位不同）——
+  这是 §13.26 相机基向量"看似同步"的隐性偏差，也是续算缓存键失配的根因。
+  现在统一 `setprecision(9)`（float32 精确往返）。
+- **renderStatus 完成门修复（既有 bug）**：REST 的 `completed` 此前用 `encoded` 把关，
+  而 progressive 链每个 chunk 编码都会置位——最终 chunk 的 final PNG 尚未落地时报
+  completed，REST 轮询者 `GET /image?final=1` 404（WS 的 render-completed 本来就在
+  编码后发布，浏览器路径无恙）。新增 `finalReady`（finalBytes 落地或"无帧可出"的
+  短路径才置位）作 REST 门。
+
+**视角续算缓存（第一级：精确键）**：
+- `WavefrontRenderContext::snapshot/restoreAccumulation`：整份可续算状态
+  （`accum` 逐像素累加器 + `sampleTag` + `adaptStats` + `nextSample` 计数）D2H/H2D
+  到**主机内存**（显存归场景）。样本种子是 (像素, 绝对样本号) 的纯函数（§5.4/13.16），
+  所以"快照→恢复→续算"与"从未离开"**逐位一致**（实测断言通过）。
+- `RenderServer::ViewKey`：完整辐射键 = 量化相机（位置 1mm、方向/up 分量 1e-4、
+  fov/focus/coc 1e-3——吸收 JSON 回环与浏览器欧拉重推导的 ~1e-5 漂移；跨桶只退化为
+  冷启动，绝不误合并）+ 宽高/maxDepth/NEE K/seed/自适应三件套 + 太阳。
+  **显示参数刻意不入键**（曝光/tint/sat/bloom/降噪），它们不改变累加器；
+  spp/progressive 仅在自适应开启时入键（其早停时序依赖 chunk 计划）。
+- 机制（全部发生在 GPU worker 线程，与 pendingReset 同规则）：
+  - **懒快照**：视图切换触发重置前，把旧视图状态 D2H 一次（每切换一次，从不每 chunk）。
+    ≥16spp 才缓存；blob > cap/4 跳过（交付画布 ~490MB 不挤占交互槽位）。
+  - **命中恢复**：键命中 → H2D 恢复、链从缓存样本数继续；样本数 ≥ 新预算 → 走 A2
+    零样本 reencode 直接回帧。恢复后 host blob 立即释放（设备态变 live）。
+  - **失效**：`resetAccumulation:1` 显式请求（hard）删除该键槽位并冷启动（CLI 复测
+    工具语义不变）；parity 交付链不缓存。LRU 上限 `RENDER_VIEW_CACHE_MB`（默认 1024，0=关）。
+- 实测（V100，bistro-delivery，960×531@128 链）：
+
+  | 场景 | 冷启动 | 重访（命中） |
+  |---|---|---|
+  | GPU 链 @128 完成 | 43.2s（首帧 4.53s） | **1.0s**（满质量帧） |
+  | CPU 链 @64（位级对照） | 26.1s | 满预算命中 5.2s；从 40spp 续算 12.7s |
+
+  - 逐字节断言：重访链最终 PNG sha 与冷启动/从未离开参考**完全一致**
+    （`b9f561c4…` 三处相同）；parity 确定性回归通过；契约检查全 PASS。
+  - 显存→内存账：960×531 槽位 ~95MB（188B/px），默认 1GB 上限 ≈ 10 个机位。
+
+**第二级（相邻视角部分复用）——实测评估后否决**：用交付帧深度图做重投影覆盖率统计
+（`output_ext/overlap_probe.py`，960×531@128 深度 320×177，99.5% texel 命中）：典型浏览移动
+（yaw 5–15° / 平移 0.2–0.5m）旧帧覆盖 73–94%，大甩 30° 剩 52%——**覆盖率本身可观，
+但收益评估下来不值得做**：
+1. 第一级已解决被投诉的确切场景（重访=1s 满质量），第二级只加速"相邻新视角"，
+   而新视角首帧 3.7-4.5s、拖动档 0.47s + 浏览器 warp 已保证运动连续；
+2. 覆盖是上界——去遮挡区（5°也有 ~10%）必须全渲，边缘需逐像素拒绝测试防鬼影，
+   OIDN 还要吃逐像素样本权重（有效 spp 不再是标量），工程量与画质风险都不小；
+3. 省下的时间在 128spp 尾部占比小：种子样本对最终方差的贡献随新样本累加被稀释。
+结论：**维持第一级；第二级挂账不做**，若未来上"视角间漫游自动巡航"这类需求再重估。
+
+```bash
+# 复测
+python3 output_ext/viewcache_test.py              # CPU 链位级断言（需先起 CPU 链服务）
+python3 output_ext/viewcache_gpu_check.py 9153    # GPU 链重访回归
+# 调参
+RENDER_VIEW_CACHE_MB=0 ./scripts/delivery_browser.sh exterior1   # 关闭缓存
+RENDER_VC_DEBUG=1 ...                                            # 键诊断转储
+```
+
 ## 许可证
 
 MIT（见 [LICENSE](LICENSE)）。第三方组件：stb（public domain/MIT）、three.js（MIT）；`reference/` 为 Raym0nade（MIT © Meng Chu & Yuchen Yang）本地副本，不随本仓库分发；Bistro 场景资产与官方渲染图版权归 [NVIDIA ORCA](https://developer.nvidia.com/orca/amazon-lumberyard-bistro)。

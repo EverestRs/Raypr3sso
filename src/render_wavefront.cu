@@ -671,6 +671,63 @@ int WavefrontRenderContext::nextSample() const {
     return state_->nextSample.load(std::memory_order_acquire);
 }
 
+// ---- View resume cache (README §13.27) ----
+// Blob = [accum | sampleTag | adaptStats] raw device bytes, host-side.
+// These three arrays + nextSample ARE the continuation state: every other
+// buffer is per-call scratch, and the float4 AOV outputs are rewritten by
+// finalize from accum on every chunk. Seeds are pure functions of
+// (pixel, absolute sample index), so restoring the blob and the counter is
+// bit-identical to a chain that never left — for an identical radiance
+// parameter tuple, which the CALLER guarantees via its cache key.
+size_t WavefrontRenderContext::accumulationSnapshotBytes(int pixelCount) {
+    return sizeof(WFPixelAccum) * size_t(pixelCount) +
+           sizeof(int) * size_t(pixelCount) +
+           4 * sizeof(unsigned long long);
+}
+
+bool WavefrontRenderContext::snapshotAccumulation(void* dst, int pixelCount) const {
+    const WavefrontBuffers& b = state_->buffers;
+    if (pixelCount <= 0 || b.capacity < pixelCount ||
+        !b.accum || !b.sampleTag || !b.adaptStats)
+        return false;
+    unsigned char* p = static_cast<unsigned char*>(dst);
+    const size_t ab = sizeof(WFPixelAccum) * size_t(pixelCount);
+    const size_t tb = sizeof(int) * size_t(pixelCount);
+    if (cudaMemcpy(p, b.accum, ab, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    if (cudaMemcpy(p + ab, b.sampleTag, tb, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    if (cudaMemcpy(p + ab + tb, b.adaptStats, 4 * sizeof(unsigned long long),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    return true;
+}
+
+bool WavefrontRenderContext::restoreAccumulation(const void* src, int pixelCount,
+                                                 int sampleCount) {
+    WavefrontBuffers& b = state_->buffers;
+    if (pixelCount <= 0 || !src || sampleCount < 0) return false;
+    const size_t ab = sizeof(WFPixelAccum) * size_t(pixelCount);
+    const size_t tb = sizeof(int) * size_t(pixelCount);
+    // Grow if needed (a fresh allocation starts clean; we overwrite
+    // [0,pixelCount) entirely). Entries beyond pixelCount are stale but
+    // never read at this size.
+    b.ensure(pixelCount);
+    const unsigned char* p = static_cast<const unsigned char*>(src);
+    if (cudaMemcpy(b.accum, p, ab, cudaMemcpyHostToDevice) != cudaSuccess) {
+        state_->nextSample.store(0, std::memory_order_release);
+        return false;
+    }
+    if (cudaMemcpy(b.sampleTag, p + ab, tb, cudaMemcpyHostToDevice) != cudaSuccess) {
+        state_->nextSample.store(0, std::memory_order_release);
+        return false;
+    }
+    if (cudaMemcpy(b.adaptStats, p + ab + tb, 4 * sizeof(unsigned long long),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        state_->nextSample.store(0, std::memory_order_release);
+        return false;
+    }
+    state_->nextSample.store(sampleCount, std::memory_order_release);
+    return true;
+}
+
 void renderGPUWavefront(GPURenderArgs args, GPUModelData model,
                         cudaTextureObject_t skyTex,
                         PerPixelData* output, int pixelCount,

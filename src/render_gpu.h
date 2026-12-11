@@ -220,6 +220,21 @@ public:
     // already folded into the accumulation).
     int nextSample() const;
 
+    // ---- View resume cache (README §13.27) ----
+    // Host-side snapshot / restore of the ENTIRE per-pixel continuation
+    // state (accum, sampleTag, adaptStats) plus the absolute sample
+    // counter. Sample seeds are pure functions of (pixel, absolute
+    // sample index), so a chain resumed from a snapshot taken at n is
+    // bit-identical to a chain that never left that pose — PROVIDED the
+    // snapshot is applied back with an identical radiance-affecting
+    // parameter tuple (the caller owns the key; see RenderServer::ViewSlot).
+    // Both run on the GPU worker thread only, exactly like
+    // resetAccumulation() (same in-flight-store race; restore may
+    // cudaMalloc through ensure()).
+    static size_t accumulationSnapshotBytes(int pixelCount);
+    bool snapshotAccumulation(void* dst, int pixelCount) const;
+    bool restoreAccumulation(const void* src, int pixelCount, int sampleCount);
+
 private:
     struct State;
     State* state_;

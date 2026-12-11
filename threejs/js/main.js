@@ -649,10 +649,12 @@
 
     function tickWarp(dt) {
       if (!warpActive || !warpReady) return;
-      // 单层深度网格无法表达快速甩动产生的新视差：源帧与当前相机偏差
-      // 太大（>0.35rad / >1.2m）或源帧太旧（>2.5s）时，三角形会被拉成
-      // 长条。此时回退到远端旧帧（模糊）更接近“运动中大概”的观感；
-      // 下一张可接受的源帧到达时会自动切回重投影。
+      // 单层深度网格无法表达快速甩动产生的新视差：偏差过大时三角形会被
+      // 拉成长条，此时回退到远端旧帧（模糊）。门限按“源帧节奏”定：GPU 预
+      // 览链下拖动档 ~0.8s 一帧，正常甩视角一秒内 <0.6rad / <1.8m，旧门限
+      // （0.35rad / 1.2m / 2.5s）在快甩时频繁触发——画面冻结成旧帧、下一
+      // 张远端帧到达再瞬间跳变，正是“先卡后跳”的观感来源。放宽后回退只在
+      // 真正的极限甩动/源帧断流时发生。
       if (warpSource) {
         warpCurrentDir.set(0, 0, -1).applyQuaternion(camera.quaternion);
         const d = sourceDelta(warpSource, {
@@ -660,7 +662,7 @@
           direction: [warpCurrentDir.x, warpCurrentDir.y, warpCurrentDir.z]
         });
         const age = performance.now() - warpSource.time;
-        if (d.angle > 0.35 || d.pos > 1.2 || age > 2500) {
+        if (d.angle > 0.6 || d.pos > 1.8 || age > 4000) {
           dbg.warpFallback = (dbg.warpFallback || 0) + 1;
           setWarpVisible(false);
           return;
@@ -716,7 +718,9 @@
       .re-btn:hover { background:rgba(15,23,42,.88); border-color:rgba(148,163,184,.55); }
       .re-btn svg { width:17px; height:17px; stroke:#e2e8f0; fill:none;
         stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
-      .re-panel { position:fixed; top:52px; right:12px; z-index:11; width:228px;
+      /* 面板让开右缘按钮栏（34px 按钮 + 12px 边距），否则展开后盖住自己的
+         开关按钮，面板变得无法关闭。 */
+      .re-panel { position:fixed; top:52px; right:56px; z-index:11; width:228px;
         padding:10px 12px 12px; border-radius:6px; background:rgba(5,7,12,.85);
         border:1px solid rgba(148,163,184,.25); color:#e2e8f0;
         font:12px system-ui,sans-serif; max-height:calc(100vh - 70px);
@@ -931,7 +935,11 @@
       if (serverReady) submitRender(IDLE);
     }
 
-    mkBtn('settings', SVG.settings, '质量 / 曝光', () => { panel.hidden = !panel.hidden; });
+    // 与统计面板互斥（原来只单向：统计打开时隐藏设置，反之两板同位叠放）。
+    mkBtn('settings', SVG.settings, '质量 / 曝光', () => {
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) statsPanel.hidden = true;
+    });
     mkBtn('save', SVG.save, '保存当前帧 (PNG)', saveFrame);
     mkBtn('home', SVG.home, '回到标定机位 (R)', goHome);
     mkBtn('full', SVG.full, '全屏 (F)', toggleFullscreen);
@@ -1181,6 +1189,8 @@
       + '<div class="re-row"><span>预览分辨率</span><b id="re-stat-res" style="margin-left:auto;font-weight:600"></b></div>'
       + '<div class="re-row"><span>采样</span><b id="re-stat-spp" style="margin-left:auto;font-weight:600"></b></div>'
       + '<div class="re-row"><span>chunk 间隔</span><b id="re-stat-cad" style="margin-left:auto;font-weight:600"></b></div>'
+      + '<div class="re-row"><span>warp 跟手</span><b id="re-stat-warp" style="margin-left:auto;font-weight:600"></b></div>'
+      + '<div class="re-row"><span>提交节奏</span><b id="re-stat-submit" style="margin-left:auto;font-weight:600"></b></div>'
       + '<div class="re-row"><span>曝光</span><b id="re-stat-exp" style="margin-left:auto;font-weight:600"></b></div>'
       + '<div class="re-row"><span>预计剩余</span><b id="re-stat-eta" style="margin-left:auto;font-weight:600"></b></div>';
     document.body.appendChild(statsPanel);
@@ -1206,6 +1216,12 @@
       stat('re-stat-spp', lastBudget > 0 ? `${lastSample}/${lastBudget} spp` : '—');
       const m = median(cadence);
       stat('re-stat-cad', m != null ? `${Math.round(m)} ms` : '—');
+      // 交互诊断计数（= window.__remoteDebug，F12 控制台可看全量）。
+      const rd = window.__remoteDebug || {};
+      stat('re-stat-warp',
+        `显 ${rd.warpShown || 0} · 冻结 ${rd.warpFallback || 0} · 拒源 ${rd.warpRejected || 0}`);
+      stat('re-stat-submit',
+        `拖 ${rd.dragFired || 0} · 提 ${rd.submits || 0} · 让路 ${rd.skippedInFlight || 0}`);
       const e = tierExposure(camera.position);
       stat('re-stat-exp', e > 0 ? e.toFixed(1) : (autoOn ? '自动' : '—'));
       const eta = etaSeconds();
@@ -2159,11 +2175,18 @@
     });
 
     createSession();
+    // 统计面板开着时按 2Hz 刷诊断（warp 冻结/让路计数每帧都在变，
+    // 只靠预览帧到达刷新会滞后）。
+    let statsTick = 0;
     return {
       tick: (dt) => {
         tickMovement(dt || 0.016);
         tickWarp();
         updateAutoSink(dt || 0.016);
+        if (!statsPanel.hidden && performance.now() - statsTick > 500) {
+          statsTick = performance.now();
+          updateStats();
+        }
       },
       refresh: () => { if (serverReady) { scheduleDrag(); scheduleIdle(); } }
     };
