@@ -104,6 +104,18 @@ struct OidnCache {
     size_t bytes = 0;
     bool broken = false;
     OIDNDevice devCpu = nullptr;
+    // Dedicated NON-BLOCKING stream (§13.28). The binary is compiled with
+    // --default-stream per-thread, so our kernels run on each thread's own
+    // stream; OIDN is a prebuilt library that would otherwise use the
+    // legacy default stream, whose implicit synchronization re-serializes
+    // encode against the render worker. Binding OIDN to its own
+    // non-blocking stream leaves only the events we hand it.
+    cudaStream_t stream = nullptr;
+    cudaEvent_t evIn = nullptr, evOut = nullptr;
+    // True only when the device was created WITH the explicit stream
+    // (oidnNewCUDADevice). The plain oidnNewDevice fallback runs on the
+    // legacy default stream, so staging copies must go to stream 0 too.
+    bool streamBound = false;
 };
 OidnCache& oidnCache() { static OidnCache c; return c; }
 
@@ -115,7 +127,21 @@ bool oidnEnsureGpu(OidnCache& C, size_t bytes) {
     for (OIDNBuffer* b : {&C.bc, &C.ba, &C.bn, &C.bo})
         if (*b) { oidnReleaseBuffer(*b); *b = nullptr; }
     if (!C.dev) {
-        C.dev = oidnNewDevice(OIDN_DEVICE_TYPE_CUDA);
+        if (!C.stream)
+            cudaStreamCreateWithFlags(&C.stream, cudaStreamNonBlocking);
+        if (!C.evIn)
+            cudaEventCreateWithFlags(&C.evIn, cudaEventDisableTiming);
+        if (!C.evOut)
+            cudaEventCreateWithFlags(&C.evOut, cudaEventDisableTiming);
+        // Prefer the explicit-stream constructor so OIDN never touches the
+        // legacy default stream; fall back to the plain device when the
+        // prebuilt library lacks it (semantics stay correct, just serial).
+        if (C.stream) {
+            int devId = -1;   // current device
+            C.dev = oidnNewCUDADevice(&devId, &C.stream, 1);
+            C.streamBound = C.dev != nullptr;
+        }
+        if (!C.dev) C.dev = oidnNewDevice(OIDN_DEVICE_TYPE_CUDA);
         if (!C.dev) { C.broken = true; return false; }
         oidnCommitDevice(C.dev);
         const char* err = nullptr;
@@ -152,9 +178,22 @@ bool oidnRunRTDevice(const void* dColor, const void* dAlbedo, const void* dNorma
     auto& C = oidnCache();
     std::lock_guard<std::mutex> lock(C.mu);
     if (!oidnEnsureGpu(C, bytes)) return false;
+    // §13.28: staging copies and the filter run on OIDN's own non-blocking
+    // stream; the caller's per-thread stream (where the AOVs were written)
+    // hands over through an event. OIDN's oidnExecuteFilter is synchronous
+    // (it joins its stream before returning), so after it returns the result
+    // buffer is complete and the caller-stream copy-out below is safe.
+    // When the device fell back to the plain constructor there is no bound
+    // stream: everything stays on the caller's per-thread stream (ordered
+    // by construction) and no handshake is needed.
+    const cudaStream_t oidnS = (C.streamBound && C.stream) ? C.stream : (cudaStream_t)0;
+    if (C.streamBound && C.stream && C.evIn) {
+        cudaEventRecord(C.evIn, 0);                    // caller thread's stream
+        cudaStreamWaitEvent(oidnS, C.evIn, 0);
+    }
     auto d2d = [&](OIDNBuffer dst, const void* src) {
-        return cudaMemcpy(oidnGetBufferData(dst), src, bytes,
-                          cudaMemcpyDeviceToDevice) == cudaSuccess;
+        return cudaMemcpyAsync(oidnGetBufferData(dst), src, bytes,
+                               cudaMemcpyDeviceToDevice, oidnS) == cudaSuccess;
     };
     if (!d2d(C.bc, dColor) || !d2d(C.ba, dAlbedo) || !d2d(C.bn, dNormal)) {
         C.broken = true;
@@ -176,9 +215,9 @@ bool oidnRunRTDevice(const void* dColor, const void* dAlbedo, const void* dNorma
         fflush(stderr);
         return false;
     }
-    cudaDeviceSynchronize();
-    if (cudaMemcpy(dOut, oidnGetBufferData(C.bo), bytes,
-                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+    // Result back on the caller's stream (ordered after OIDN finished).
+    if (cudaMemcpyAsync(dOut, oidnGetBufferData(C.bo), bytes,
+                        cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
         C.broken = true;
         return false;
     }
@@ -199,13 +238,19 @@ bool oidnRunRT(const std::vector<float>& color, const std::vector<float>& albedo
             // The CUDA backend cannot dereference plain malloc'd host
             // memory ("image data not accessible by the device") — stage
             // through OIDN device buffers. UVA makes the device pointers
-            // addressable from the runtime context.
+            // addressable from the runtime context. The H2D copies go to
+            // the calling thread's per-thread stream; OIDN runs on its own
+            // non-blocking stream, so hand over with an event (§13.28).
             if (cudaMemcpy(oidnGetBufferData(C.bc), color.data(), bytes,
                            cudaMemcpyHostToDevice) == cudaSuccess &&
                 cudaMemcpy(oidnGetBufferData(C.ba), albedo.data(), bytes,
                            cudaMemcpyHostToDevice) == cudaSuccess &&
                 cudaMemcpy(oidnGetBufferData(C.bn), normal.data(), bytes,
                            cudaMemcpyHostToDevice) == cudaSuccess) {
+                if (C.streamBound && C.stream && C.evIn) {
+                    cudaEventRecord(C.evIn, 0);
+                    cudaStreamWaitEvent(C.stream, C.evIn, 0);
+                }
                 oidnSetFilterImage(C.flt, "color",  C.bc, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
                 oidnSetFilterImage(C.flt, "albedo", C.ba, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
                 oidnSetFilterImage(C.flt, "normal", C.bn, OIDN_FORMAT_FLOAT3, width, height, 0, 0, 0);
@@ -215,7 +260,6 @@ bool oidnRunRT(const std::vector<float>& color, const std::vector<float>& albedo
                 oidnExecuteFilter(C.flt);
                 const char* err = nullptr;
                 if (oidnGetDeviceError(C.dev, &err) == OIDN_ERROR_NONE) {
-                    cudaDeviceSynchronize();
                     if (cudaMemcpy(out.data(), oidnGetBufferData(C.bo), bytes,
                                    cudaMemcpyDeviceToHost) == cudaSuccess) {
                         fprintf(stderr, "OIDN device: CUDA (device-buffer staging)\n");
@@ -1734,14 +1778,14 @@ bool postProcessGPU(Photo& photo, int shadeOptions, int spp, int denoiseQuality)
 
     const auto tUp0 = std::chrono::steady_clock::now();
     if (!gpuPostUpload(photo, ctx)) return false;
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(0));   // §13.28: this thread only
     const double upMs = msOf(tUp0, std::chrono::steady_clock::now());
 
     const auto tDn0 = std::chrono::steady_clock::now();
     if ((shadeOptions & Photo::DoDenoise) &&
         !gpuPostDenoise(photo, ctx, denoiseQuality))
         return false;
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(0));   // §13.28: this thread only
     const double dnMs = msOf(tDn0, std::chrono::steady_clock::now());
 
     const auto tDis0 = std::chrono::steady_clock::now();
@@ -1760,12 +1804,12 @@ bool postProcessGPU(Photo& photo, int shadeOptions, int spp, int denoiseQuality)
     if (!gpuDespeckle(ctx)) return false;
 
     if ((shadeOptions & Photo::DoFXAA) && !gpuFxaa(ctx)) return false;
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(0));   // §13.28: this thread only
     const double disMs = msOf(tDis0, std::chrono::steady_clock::now());
 
     const auto tDl0 = std::chrono::steady_clock::now();
     if (!gpuDownload(photo, ctx)) return false;
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(0));   // §13.28: this thread only
     const double dlMs = msOf(tDl0, std::chrono::steady_clock::now());
 
     fprintf(stderr, "POSTGPU timings: upload=%.0fms denoise=%.0fms display=%.0fms download=%.0fms total=%.0fms\n",

@@ -1739,6 +1739,47 @@ RENDER_VIEW_RESUME_LEVEL=2 RENDER_VIEW_SEED_SPP=6 ...           # 开启相邻�
 RENDER_VC_DEBUG=1 ...                                            # 键诊断转储
 ```
 
+### 13.28 预览链异步化：per-thread 流 + OIDN 专属流（2026-12-12）
+
+**问题**：GPU worker（波前 chunk）与 encode 线程（GPU 显示链 + OIDN）此前都在
+**legacy 默认流**上：encode 的每个 kernel/memcpy 排进 worker 已提交的下一 chunk
+之后，`cudaDeviceSynchronize` 还会连 worker 的在途 kernel 一起等。因此
+"渲 chunk N+1" 与 "编码 chunk N" 在 GPU 上严格串行——§13.26 的 OIDN 缓存把单次
+denoise 从 1.03s 压到 0.55s，但这 0.55s 仍然叠在渲染时间上（实测 wall ≈
+Σrender + Σencode）。
+
+**改动**：
+- 两个 CUDA TU 统一 `--default-stream=per-thread`：每个线程的隐式 kernel 发射、
+  memcpy、`cudaStreamSynchronize(0)` 绑定到**自己**的流（二进制已验证引用
+  `cudaLaunchKernel_ptsz` / `cudaMemcpy_ptds` / `cudaStreamSynchronize_ptsz`）。
+- `image_gpu.cu` 的 4 处 `cudaDeviceSynchronize()`（阶段计时 + 门控）改为
+  `cudaStreamSynchronize(0)`——只等本线程，不再等 worker 的 chunk。
+- **OIDN 绑专属非阻塞流**：`oidnNewCUDADevice(&dev, &stream, 1)`。OIDN 是预编译
+  库，若落在 legacy 流上会隐式同步所有 blocking 流、把两边重新串起来。暂存拷贝
+  与 filter 都在该流上，与调用线程流之间用一个 `cudaEvent` 单点交接
+  （`oidnExecuteFilter` 同步语义保证返回即完成）；库不支持显式流时回退
+  `oidnNewDevice` 并把暂存拷回调用线程流（等价旧行为）。
+- 共享缓冲审视：encode 读的是 worker 回传的 **host** AOV 副本（`PerPixelData`），
+  设备侧 OIDN staging buffer 归 encode 线程独有——两线程无共享设备缓冲，并发安全。
+
+**实测**（960×531，6×8spp chunk + denoiseQuality 3，机器同时跑外部训练任务，绝对
+值不可比但结构量可比）：
+
+| 量 | 值 |
+|---|---|
+| Σrender（6 chunk） | 28.4s |
+| Σencode（6 次，0.12–1.0s） | 4.2s |
+| wall（串行预期 ≈ 32.6s） | **29.7s** |
+
+即 **~70% 的编码时间被渲染隐藏**（只剩首帧编码与末次编码暴露在关键路径上）。
+单 chunk 请求（拖动档）不重叠也无回归；首帧延迟不变（8.9s→8.9s，GPU 被外部任务
+占满时）。GPU 链终帧 vs CPU parity 链：MAE 2.62 / PSNR 37.85dB、均值/方差一致
+（既有"统计等价、非逐字节"语义不变）。parity 交付链（CPU 显示链）完全不受影响。
+
+**边界**：真·流并行受 SM 竞争约束——encode kernel 与路径追踪抢同卡算力，收益是
+填掉编码在关键路径上的空窗，而非免费并行；显存分配（DevBuf 首次增长、
+`cudaFree` 会话回收）仍是设备级同步点，只发生在首块/关会话。
+
 ## 许可证
 
 MIT（见 [LICENSE](LICENSE)）。第三方组件：stb（public domain/MIT）、three.js（MIT）；`reference/` 为 Raym0nade（MIT © Meng Chu & Yuchen Yang）本地副本，不随本仓库分发；Bistro 场景资产与官方渲染图版权归 [NVIDIA ORCA](https://developer.nvidia.com/orca/amazon-lumberyard-bistro)。

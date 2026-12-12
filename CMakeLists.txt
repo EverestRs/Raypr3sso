@@ -180,6 +180,17 @@ target_include_directories(render_core PUBLIC
     ${CMAKE_SOURCE_DIR}/include
 )
 target_compile_definitions(render_core PUBLIC RENDERER_HAS_CUDA)
+# Per-thread default streams (§13.28). The GPU worker (wavefront chunk) and
+# the encode thread (GPU display chain + OIDN) previously shared the legacy
+# default stream: every encode op queued behind the worker's next chunk and
+# every cudaDeviceSynchronize waited for it, so post-processing serialized
+# with rendering. With per-thread semantics each thread's implicit launches,
+# memcpys and cudaStreamSynchronize(0) bind to that thread's own stream, so
+# encode(chunk N) overlaps render(chunk N+1). Safe because the two sides
+# share no device buffers (encode reads host AOV copies; OIDN has its own
+# staging buffers and, from now on, its own non-blocking stream).
+target_compile_options(render_core PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread>)
 target_link_libraries(render_core PUBLIC
     glm
     stb
