@@ -21,6 +21,8 @@ reference/
 
 # ---- 会话与临时文件 ----
 .zcode/
+.trae/
+.trae-html-share-packages/
 *.log
 *.tmp
 tmp_cleanup_report.md
