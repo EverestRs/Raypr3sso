@@ -3,7 +3,7 @@
 # total refine duration, and payload size. The before/after yardstick for the
 # browser real-time speed work.
 #
-# Usage: bench_refine.py [port] [server_binary] [--model=sphere-test|bistro] [--spp=128]
+# Usage: bench_refine.py [port] [server_binary] [--model=MODEL] [--spp=128]
 import base64
 import json
 import os
@@ -14,6 +14,10 @@ import sys
 import tempfile
 import time
 import urllib.request
+from io import BytesIO
+
+import numpy as np
+from PIL import Image
 
 TOKEN = "benchtoken"
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9155
@@ -87,6 +91,9 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("RENDER_")}
     env["RENDER_TOKEN"] = TOKEN
     env["RENDER_PERF"] = "1"
+    if MODEL in ("bistro-delivery", "bistro-delivery2",
+                 "bistro-interior-delivery", "bistro-interior2-delivery"):
+        env["RENDER_SHOWCASE_MODEL"] = MODEL
     log = open(os.path.join(dump, "server.log"), "wb")
     srv = subprocess.Popen([BIN, "127.0.0.1", str(PORT)], env=env,
                            stdout=log, stderr=log)
@@ -109,7 +116,15 @@ def main():
 
         cam = {"position": [2.5, 1.2, 2.0], "direction": [-0.7, -0.35, -0.61],
                "up": [0, 1, 0], "fov": 35}
-        if MODEL.startswith("bistro"):
+        if MODEL == "bistro-delivery":
+            cam = {"position": [-23.011794, 6.429860, -0.190645],
+                   "direction": [0.965115, -0.260518, 0.026140],
+                   "up": [0, 1, 0], "fov": 37.8505}
+        elif MODEL == "bistro-delivery2":
+            cam = {"position": [13.615148, 2.221595, 11.964417],
+                   "direction": [-0.750664, -0.009096, -0.660621],
+                   "up": [0, 1, 0], "fov": 38.0}
+        elif MODEL.startswith("bistro"):
             cam = {"position": [-0.833, 3.099, -1.471],
                    "direction": [0.993846, -0.104828, -0.0358017],
                    "up": [0.104761, 0.99449, -0.00377383], "fov": 40.5}
@@ -118,13 +133,14 @@ def main():
         ws = Ws("127.0.0.1", PORT,
                 f"/api/sessions/{sid}/events?token={TOKEN}")
         base = {"width": 640, "height": 360, "sppBudget": SPP,
-                "maxDepth": 6, "neeK": 2, "denoise": 1}
+                "maxDepth": 6, "neeK": 2, "denoise": 1, "seed": 0}
         # 两种模式对比：old = 固定 8spp chunk + 每 chunk 完整降噪（旧行为，
         # 预览格式已 JPEG 化）；new = progressive 几何 chunk + quick/OIDN 分档。
         runs = [("old(fixed8,full)", dict(base, chunkSpp=8)),
                 ("new(progressive)", dict(base, progressive=1,
                                           adaptiveMin=16, adaptiveCheck=8,
                                           adaptiveThresh=0.02))]
+        final_frames = {}
         for label, body in runs:
             req("POST", f"/api/sessions/{sid}/camera", cam)
             t0 = time.time()
@@ -146,8 +162,12 @@ def main():
                 f"http://127.0.0.1:{PORT}/api/renders/{r['renderId']}/image",
                 headers={"Authorization": f"Bearer {TOKEN}"})
             with urllib.request.urlopen(rq, timeout=60) as resp:
-                final_bytes = len(resp.read())
+                image_data = resp.read()
+                final_bytes = len(image_data)
                 final_type = resp.headers.get("Content-Type", "?")
+            final_frames[label] = image_data
+            image = Image.open(BytesIO(image_data)).convert("RGB")
+            image.save(os.path.join(dump, label.replace("/", "_") + ".png"))
 
             first = previews[0][0] if previews else float("nan")
             intervals = [previews[i][0] - previews[i - 1][0]
@@ -161,6 +181,29 @@ def main():
                       f"min {min(intervals)*1000:.0f} max {max(intervals)*1000:.0f}")
             print(f"final image   : {final_bytes} bytes ({final_type})")
             print(f"preview times : {[f'{t:.2f}s@{s}' for t, _, s in previews]}")
+        old_image = np.asarray(
+            Image.open(BytesIO(final_frames["old(fixed8,full)"])).convert("RGB"),
+            dtype=np.float32) / 255.0
+        new_image = np.asarray(
+            Image.open(BytesIO(final_frames["new(progressive)"])).convert("RGB"),
+            dtype=np.float32) / 255.0
+        if old_image.shape == new_image.shape:
+            lum_w = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+            old_luma = old_image @ lum_w
+            new_luma = new_image @ lum_w
+            diff = old_luma - new_luma
+            mse = float(np.mean(diff * diff))
+            psnr = float("inf") if mse == 0 else 10.0 * np.log10(1.0 / mse)
+            print("--- fixed vs progressive quality probe (same seed) ---")
+            print(f"luma MAE={np.abs(diff).mean():.4f} PSNR={psnr:.2f}dB "
+                  f"|dluma|<0.05: {(np.abs(diff) < 0.05).mean()*100:.1f}%")
+            for label, luma in (("fixed", old_luma), ("progressive", new_luma)):
+                p10, median, p90 = np.percentile(luma, [10, 50, 90])
+                print(f"{label:12s} mean={luma.mean():.3f} "
+                      f"p10={p10:.3f} median={median:.3f} p90={p90:.3f}")
+            print(f"frame files  : {dump}/*.png")
+        else:
+            print("quality probe: skipped (frame size mismatch)")
         return 0
     finally:
         srv.terminate()
