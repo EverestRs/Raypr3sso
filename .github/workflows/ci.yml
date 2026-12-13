@@ -23,8 +23,12 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          # zlib1g-dev: Ubuntu's libassimp-dev package config hardcodes
+          # /usr/lib/x86_64-linux-gnu/libz.so into its link interface, but the
+          # dev package does not depend on zlib1g-dev — without it the link
+          # step fails with "No rule to make target .../libz.so".
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            cmake g++ libassimp-dev curl clang-format
+            cmake g++ libassimp-dev zlib1g-dev curl clang-format
 
       - name: Format check (files added since base)
         continue-on-error: true
@@ -33,7 +37,22 @@ jobs:
         run: scripts/ci/format_check.sh "${BASE_SHA:-}"
 
       - name: Build + CPU smoke
-        run: BUILD_DIR=build-ci scripts/ci.sh --no-gpu
+        run: |
+          # Turn compiler diagnostics into check annotations so the actual
+          # error is visible without downloading the step log.
+          echo "::add-matcher::.github/matchers/gcc.json"
+          BUILD_DIR=build-ci scripts/ci.sh --no-gpu
+          echo "::remove-matcher owner=gcc::"
+
+      - name: Show errors in annotations on failure
+        if: failure()
+        run: |
+          if [ -f build-ci/build.log ]; then
+            grep -E 'error:|Error [0-9]' build-ci/build.log | head -20 \
+              | sed 's/^/::error::/' || echo "build.log has no error lines"
+          else
+            echo "::error::build-ci/build.log missing (configure failed?)"
+          fi
 
       - name: Upload build log
         if: always()
